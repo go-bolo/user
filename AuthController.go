@@ -537,15 +537,11 @@ func (ctl *AuthController) ForgotPassword_Request(c echo.Context) error {
 			},
 		})
 		if err != nil {
-			logrus.WithFields(logrus.Fields{
-				"error": err,
-			}).Error("AuthController.ForgotPasswordChange_Request error on create email")
+			logrus.Error("AuthController.ForgotPasswordChange_Request error on create email")
 		} else {
 			err = email.Send()
 			if err != nil {
-				logrus.WithFields(logrus.Fields{
-					"error": err,
-				}).Error("AuthController.ForgotPasswordChange_Request error on send email")
+				logrus.Error("AuthController.ForgotPasswordChange_Request error on send email")
 			}
 		}
 	}
@@ -556,8 +552,6 @@ func (ctl *AuthController) ForgotPassword_Request(c echo.Context) error {
 // ForgotPassword_RequestWithIdentifier - Step 1 to change password
 func (ctl *AuthController) ForgotPassword_RequestWithIdentifier(c echo.Context) (err error) {
 	ctx := c.(*bolo.RequestContext)
-
-	authPlugin := ctx.App.GetPlugin("auth").(*AuthPlugin)
 
 	isJson := ctx.GetResponseContentType() == "application/json"
 	if !isJson {
@@ -648,9 +642,8 @@ func (ctl *AuthController) ForgotPassword_RequestWithIdentifier(c echo.Context) 
 			})
 
 			logrus.WithFields(logrus.Fields{
-				"resetTokenURL": authToken.GetResetUrl(ctx, body.ResetPrefixName, authPlugin.ResetPrefixNames),
-				"user_id":       u.GetID(),
-			}).Warn("AuthController.ForgotPassword_RequestWithIdentifier E-mail not sent, then the reset token url was logged")
+				"user_id": u.GetID(),
+			}).Warn("AuthController.ForgotPassword_RequestWithIdentifier email not sent")
 		}
 
 		if isJson {
@@ -686,16 +679,12 @@ func SendRequestResetPasswordEmail(ctx *bolo.RequestContext, authToken *user_mod
 		},
 	})
 	if err != nil {
-		logrus.WithFields(logrus.Fields{
-			"error": err,
-		}).Error("AuthController.ForgotPassword_RequestWithIdentifier error on create email")
-		return false, err
+		logrus.Error("AuthController.ForgotPassword_RequestWithIdentifier error on create email")
+		return false, errors.New("could not create password reset email")
 	}
 	err = email.QueueToSend()
 	if err != nil {
-		logrus.WithFields(logrus.Fields{
-			"error": err,
-		}).Error("AuthController.ForgotPassword_RequestWithIdentifier error on QueueToSend email")
+		logrus.Error("AuthController.ForgotPassword_RequestWithIdentifier error on QueueToSend email")
 		return false, nil
 	}
 
@@ -753,7 +742,7 @@ func (ctl *AuthController) ForgotPassword_ResetPage(c echo.Context) error {
 		return &bolo.HTTPError{
 			Code:     http.StatusNotFound,
 			Message:  "auth.forgot-password.token.not-found",
-			Internal: errors.New("auth.forgot-password.token.invelid token=" + token),
+			Internal: errors.New("auth.forgot-password.token.invalid"),
 		}
 	}
 
@@ -847,7 +836,7 @@ func (ctl *AuthController) ForgotPassword_Process(c echo.Context) error {
 		return &bolo.HTTPError{
 			Code:     http.StatusBadRequest,
 			Message:  "auth.forgot-password.token.invalid",
-			Internal: errors.New("auth.forgot-password.token.invelid token=" + body.Token),
+			Internal: errors.New("auth.forgot-password.token.invalid"),
 		}
 	}
 

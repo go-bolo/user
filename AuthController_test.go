@@ -617,3 +617,40 @@ func TestGenericUserWritesIgnorePrivilegedFields(t *testing.T) {
 	assert.NoError(t, app.GetDB().First(&storedTarget, target.ID).Error)
 	assert.Equal(t, []string{"administrator"}, storedTarget.GetRoles())
 }
+
+func TestForgotPasswordInvalidTokenDoesNotLeak(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+
+	app := NewApp(t)
+	ctx := app.NewRequestContext(&bolo.RequestContextOpts{App: app})
+	u := &user_models.UserModel{
+		Username: "sec05-user", Email: "sec05-user@example.com", DisplayName: "Test", Active: true,
+	}
+	assert.NoError(t, u.Save(ctx))
+	defer u.Delete()
+
+	secret := "invalid-reset-token-for-regression"
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/auth/forgot-password/process", strings.NewReader(`{"token":"`+secret+`","userID":"`+u.GetID()+`","newPassword":"unused","rNewPassword":"unused"}`))
+	req.Header.Set(echo.HeaderContentType, "application/json")
+	rec := httptest.NewRecorder()
+	echoCtx := app.GetRouter().NewContext(req, rec)
+	requestCtx := bolo.NewRequestContext(&bolo.RequestContextOpts{EchoContext: echoCtx})
+	controller := &user.AuthController{App: app}
+
+	err := controller.ForgotPassword_Process(requestCtx)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+
+	pageReq := httptest.NewRequest(http.MethodGet, "/auth/"+u.GetID()+"/forgot-password/reset?t="+secret, nil)
+	pageRec := httptest.NewRecorder()
+	pageEchoCtx := app.GetRouter().NewContext(pageReq, pageRec)
+	pageEchoCtx.SetParamNames("userID")
+	pageEchoCtx.SetParamValues(u.GetID())
+	pageCtx := bolo.NewRequestContext(&bolo.RequestContextOpts{EchoContext: pageEchoCtx})
+	err = controller.ForgotPassword_ResetPage(pageCtx)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+}
