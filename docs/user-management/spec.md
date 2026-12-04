@@ -184,7 +184,7 @@ Variables read by this feature's code (defaults shown as implemented):
 | `SITE_NAME` | `App` | `renderClientAppConfigs` | `appName` in client config. |
 | `SITE_SESSION_PATH` | `/` | `GetSessionOptions` | Session cookie path. |
 | `SITE_SESSION_MAX_AGE` | `604800` (`86400*7`) | `GetSessionOptions` | Session cookie max age in seconds. |
-| `SITE_SESSION_HTTP_ONLY` | `false` | `GetSessionOptions` | Session cookie HttpOnly flag. |
+| `SITE_SESSION_HTTP_ONLY` | ignored (`HttpOnly=true`) | `GetSessionOptions` | Deprecated/ignored; the session cookie is always HttpOnly. |
 | `SITE_SESSION_RESAVE` | `true` | Auth plugin middleware wiring | Session resave flag (read in `AuthPlugin.bindMiddlewares`). |
 
 Framework-level variables consumed indirectly: `GO_ENV` (env in client config), `APP_ORIGIN`/`PROTOCOL`/`DOMAIN`/`PORT` (`ctx.AppOrigin`), `DB_URI` + `DB_ENGINE` (database connection used by all model queries; tests use `DB_ENGINE=sqlite`). Redis addresses (`SITE_OAUTH2_ADDR_WRITER`/`SITE_OAUTH2_ADDR_READER`) belong to the OAuth2/session storage and are covered by the authentication doc.

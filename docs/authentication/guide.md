@@ -16,9 +16,11 @@ tags: [authentication, login, sessions, password-reset, throttling, recaptcha, r
 The `authentication` feature is provided by the `auth` plugin (`user.NewAuthPlugin`, plugin name `"auth"`) of the `github.com/go-bolo/user` module. It bundles the classic account-security building blocks of a Bolo application:
 
 - **Password login/logout** with HTML pages and redirects (`/login`, `/logout`, `SessionController`) and a JSON-friendly logout API (`/auth/logout`, `AuthController`) that also revokes OAuth2 tokens (see [oauth2-password](../oauth2-password/guide.md)).
-- **Redis-backed session authentication**: a global Echo middleware loads the `uid` stored in the `session` cookie, resolves the `UserModel`, and fills `RequestContext.IsAuthenticated`, `RequestContext.AuthenticatedUser` and the user roles used by permission checks.
+- **Redis-backed session authentication**: a global Echo middleware loads the `uid` stored in the `session` cookie, resolves the `UserModel`, and fills `RequestContext.IsAuthenticated`, `RequestContext.AuthenticatedUser` and the user roles used by permission checks. Cookies are always `HttpOnly`, use `SameSite=Lax`, and set `Secure` in production.
 - **Password management**: change own password (HTML + `/api/v2` JSON), admin "set password" for a user (guarded by the `manage_users` permission), and a three-step forgot-password flow based on one-time `authtokens` records.
-- **Security helpers** (package `user/security`): a Redis-backed login throttle (`LoginThrottle`) and a Google reCAPTCHA v2/v3 verification client (`ReCAPTCHA`).
+- **Login protection**: atomic Redis throttling by normalized account and trusted/direct IP on session, OAuth2 opaque and OAuth2 JWT password login. Credential failures share a generic response and Redis failures fail closed with `503`.
+- **Password creation policy**: minimum 12 Unicode code points, maximum 72 UTF-8 bytes, local common-password denylist, passphrases allowed without composition rules.
+- **Optional security helper**: a Google reCAPTCHA v2/v3 verification client (`ReCAPTCHA`); the host application may wire it into its own routes.
 - **Auth email templates** (`email-templates.go`): account activation, reset password and change password notifications registered in the `emails` plugin at bootstrap.
 
 The plugin also registers the route for Facebook app-code login (`POST /auth/facebook/app-login-code`), whose internals belong to the [facebook-auth](../facebook-auth/guide.md) feature.
@@ -34,21 +36,20 @@ The plugin also registers the route for Facebook app-code login (`POST /auth/fac
   ```
 
 - Point the session Redis at `SITE_SESSION_ADDR_WRITER` / `SITE_SESSION_ADDR_READER` (and optionally `SITE_SESSION_PASSWORD`, `SITE_CACHE_DB`). The plugin creates the session store on the `bindMiddlewares` event and installs `session.Middleware` plus the session authentication middleware globally.
+- Configure throttle Redis with `AUTH_THROTTLE_REDIS_ADDR_WRITER` (falls back to `SITE_OAUTH2_ADDR_WRITER`), `SITE_OAUTH2_DB` and `SITE_OAUTH2_PASSWORD`. Reads use the writer for consistency. If deployed behind proxies, configure Echo's `IPExtractor` with trusted proxy ranges; otherwise the throttle uses `RemoteAddr` and ignores arbitrary forwarding headers. `SITE_SESSION_HTTP_ONLY` is ignored because `HttpOnly` is always enabled.
 - Log a user in by posting `email` (username or e-mail), `password` and optional `remember_me` to `/login`; on success a Redis-backed `session` cookie holding `uid` is set and the user is redirected to `/`.
 - Log out with `GET/POST /logout` (cookie-session only) or `POST /auth/logout` (optionally sending `Authorization: Bearer <access token>` and/or `X-Refresh-Token: <refresh token>` to also revoke OAuth2 tokens).
-- Recover a password: `GET/POST /auth/forgot-password` (step 1, sends the `AuthResetPasswordEmail` with a reset URL), open `/auth/:userID/forgot-password/reset?t=<token>` (step 2, validates the token), then `POST /api/v2/auth/forgot-password/process` (step 3, sets the new password and consumes the token).
+- Recover a password: `GET/POST /auth/forgot-password` sends the one-time reset email; the user opens the emailed link and submits a new password to `/api/v2/auth/forgot-password/process`. Reset destinations are restricted to local single-slash paths.
 - Change the own password via `/auth/change-password` (HTML) or `POST /api/v2/auth/change-password` (JSON, requires an authenticated user).
-- Use `user/security` building blocks from host applications:
+- Ensure newly set passwords meet the shared policy: at least 12 Unicode code points and no more than 72 UTF-8 bytes; the embedded common-password denylist is maintained in this module.
+- Use the optional `ReCAPTCHA` building block from host applications when their routes require it:
 
   ```go
-  throttle := security.NewLoginThrottle(app)
-  if ok, _ := throttle.CanLogin(userID, c); ok { /* allow attempt */ }
-
   captcha, _ := security.NewReCAPTCHA(secret, security.V3, 10*time.Second)
   err := captcha.VerifyWithOptions(response, security.VerifyOption{Action: "login", RemoteIP: c.RealIP()})
   ```
 
-  Note: inside this module these helpers are not yet wired into any HTTP handler; they are exercised only by their unit tests.
+  Note: the login throttle is wired automatically into this module's password endpoints; ReCAPTCHA remains an optional host-managed helper.
 
 ## Goals
 

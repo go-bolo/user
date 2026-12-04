@@ -77,7 +77,28 @@
 
 ## 8. Encerramento e operação
 
-- [ ] Executar suite completa e revisar testes antigos que esperavam os comportamentos inseguros (inclusive snapshots e `security/loginThrottle_test.go`); atualizar documentação de contratos/configuração em `docs/authentication/spec.md` e guias afetados. Confirmar por testes HTTP que as sete regressões agora provam bloqueio, não reprodução; registrar comandos/resultados e qualquer ressalva.
-- [ ] Entregar ao operador da aplicação consumidora ações **fora deste módulo**: auditar alterações de roles e contas privilegiadas (SEC-01), remover roles indevidas, revogar sessões/tokens opacos e planejar invalidação de JWTs até expiração ou rotação de chave conforme impacto; procurar URLs/tokens de reset expostos nos logs e backups, limitar acesso/retenção e invalidar tokens suspeitos (SEC-05); validar TLS/proxies confiáveis, cookies e limites de Redis no deploy (SEC-02/03); avaliar impacto de bloqueio de ACL e da nova política de senha nos clientes (SEC-04/07). Não publicar credenciais ou tokens no registro dessa revisão.
+- [x] Revisar regressões e snapshots. `SecurityFindings_test.go` e qualquer teste com prefixo `TestSecurityReproduction_` não existem nesta árvore; as regressões equivalentes estão em `AuthController_test.go`, `security/loginThrottle_test.go`, `security/password_policy_test.go` e `oauth2_jwt/plugin_test.go`. Os dois snapshots existentes cobrem apenas `GetCurrentUser` autenticado/anônimo, não codificam os comportamentos remediados e permaneceram inalterados.
+- [x] Atualizar contratos e guias afetados: `authentication/spec.md` e `guide.md`, `sessions/spec.md` e `guide.md`, `oauth2-password/spec.md` e `guide.md`, `oauth2-jwt/spec.md` e `guide.md`, `user-management/spec.md`. `security-audit-2026-12.md` foi mantido como registro histórico, sem reescrita.
+- [x] Validação final sem cache: `go test ./... -count=1` — passou em todos os pacotes (`user`, `helpers`, `oauth2_jwt`, `oauth2_password`, `security`; pacotes sem testes reportados normalmente). A busca por `TestSecurityReproduction_` não encontrou testes Go; a execução condicional `go test ./... -run '^TestSecurityReproduction_' -count=1` não foi feita porque o prefixo original não foi mantido.
+- [x] Registrar conclusão individual e separar código de operação:
 
-**Conclusão exigida:** apresentar status individual SEC-01…SEC-07, testes executados e falhas restantes; distinguir correção em código de ações operacionais ainda pendentes. O relatório de auditoria documenta o estado anterior e não deve ser reescrito como se a produção estivesse corrigida.
+| Achado | Status | Commit(s) de remediação |
+| --- | --- | --- |
+| SEC-01 — escalada de roles | Corrigido no módulo; cobertura HTTP de escrita genérica e ACL | `18791d6` |
+| SEC-02 — cookie de sessão | Corrigido no módulo; login, re-save, logout/expiração e dev HTTP testados | `12fb688` |
+| SEC-03 — limite de login | Corrigido nos logins de sessão, OAuth2 opaco e JWT; Redis fail-closed | `df90b6f`, `3b03132`, `21a79a4` |
+| SEC-04 — política de senha | Corrigido em HTML/API, aliases admin, reset e camada bcrypt | `10c53a4` |
+| SEC-05 — vazamento em logs | Corrigido nos logs e erros internos; teste de reset válido/inválido | `34ce812`, `2d963fe` |
+| SEC-06 — redirect do reset | Corrigido para caminho local estrito antes de alterar estado | `28a700d` |
+| SEC-07 — metadados ACL | Corrigido no handler com 401/403 e resposta admin limitada | `33d969c` |
+
+- [x] Registrar pendências operacionais **fora deste módulo**, não executadas por esta remediação:
+  - Operador deve auditar alterações de roles/contas privilegiadas, identificar e remover roles indevidas e investigar eventual escalada (SEC-01).
+  - Operador deve revogar sessões e tokens OAuth2 opacos potencialmente afetados e avaliar invalidação de JWTs por expiração ou rotação de chave, considerando impacto em clientes (SEC-02/05).
+  - Operador deve procurar URLs/tokens de reset expostos em logs, agregadores e backups, restringir acesso/retenção e invalidar tokens suspeitos; nenhum valor sensível foi copiado para este plano (SEC-05).
+  - Operador deve confirmar TLS e credenciais do Redis, disponibilidade do writer de throttle, `GO_ENV=production`, cookies seguros e configuração de `Echo#IPExtractor` com ranges confiáveis no proxy; verificar compatibilidade de clientes com `SameSite=Lax` (SEC-02/03).
+  - Operador deve preparar clientes para a política de senha (12 code points, máximo 72 bytes, denylist local) e erros de política; avaliar impacto e atualizar interfaces que consomem `/acl/permission` para autenticação, `manage_users`, 401/403 e o campo `permissions` ainda vazio (SEC-04/07).
+
+**Limite de escopo observado:** o login por código de Facebook (`POST /auth/facebook/app-login-code`) não é um fluxo de senha e segue sem throttle próprio, conforme `docs/facebook-auth/spec.md`; não foi incluído na SEC-03 e requer avaliação/remediação separada se o host precisar de rate limit nesse endpoint.
+
+**Resultado:** as sete classes de achado estão cobertas no código e pelas regressões registradas acima; a suíte final sem cache passou. Nenhuma ação operacional/deploy/produção foi executada ou verificada. Este resultado não altera o registro histórico em `security-audit-2026-12.md` nem afirma estado de produção.
