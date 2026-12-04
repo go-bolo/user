@@ -37,11 +37,11 @@ Note on dependencies: the module's `golang.org/x/oauth2 v0.19.0` dependency is u
 
 ## API contract
 
-Routes below are exactly those registered by `Oauth2PasswordPlugin.BindRoutes` (group `/auth`), plus the consumer-registered refresh paths for completeness. There is no route-level permission middleware; the global Bearer middleware authenticates but never blocks anonymous requests (except in strict-401 mode — see Flows).
+Routes below are exactly those registered by `Oauth2PasswordPlugin.BindRoutes` (group `/auth`), plus the consumer-registered refresh paths for completeness. There is no route-level permission middleware; the global Bearer middleware authenticates but never blocks anonymous requests (except in strict-401 mode — see Flows). Password authentication uses the shared canonical-account/IP Redis throttle; the JWT subplugin applies the same policy to its login route.
 
 | Method | Path | Auth / permission |
 | --- | --- | --- |
-| POST | `/auth/grant-password/authenticate` | Public (registered by this plugin). Body: `email` (required), `password` (required), `grant_type` (accepted, ignored). Malformed JSON body → `404` empty; validation error → error pipeline; unknown user/no password record → `400` messages `Usuário não encontrado ou não possuí senha cadastrada.`; wrong credentials → `400` `Email ou senha incorretos.`; inactive user → `403` warning `Conta não ativada. Por favor, verifique seu email para ativar sua conta.`; blocked user → `403` `Conta bloqueada. Entre em contato com o suporte.`; success → `200` `{access_token, refresh_token, expires_in, user}`. |
+| POST | `/auth/grant-password/authenticate` | Public (registered by this plugin). Body: `email` (required), runtime-supplied `password` (required), `grant_type` (accepted, ignored). Malformed JSON body → `404` empty; validation error → error pipeline; unknown user, no password record, wrong credentials or active throttle → generic `400`; active lock includes remaining wait, `retry_after_seconds`, `Retry-After` and password-recovery guidance; temporary rejection because concurrent checks occupy the limit asks the client to retry shortly without counting a failure; throttle Redis failure → `503`; inactive user → `403` warning; blocked user → `403` danger; success → `200` `{access_token, refresh_token, expires_in, user}`. |
 | POST | `/auth/grant-password/revoke` | Public (registered by this plugin). RFC 7009. Body: `token` (required), `token_type_hint` (optional; `access_token` revokes the access token, any other value or absence revokes the refresh token family). Malformed JSON body → `404` empty; missing `token` → validation error; always `200` `{}` otherwise, even for unknown tokens (revocation failures are only logged). |
 | POST | `/grant-password/refresh-token` | **Not registered by this plugin.** Reserved for consumers (code comment names the `mm` consumer). Consumers call `RotateRefreshToken`/`RotateRefreshTokenWithFormat` with body `{"refresh_token": "..."}` and map `RefreshError.Kind` to their HTTP contract. |
 | POST | `/auth/jwt/authenticate` | Registered by the `oauth2_jwt` subplugin (not this plugin): JWT-format variant of the password grant, reusing `ValidUsernamePassword` and `Oauth2GenerateAndSaveTokenJWT` from this package. |
@@ -115,11 +115,11 @@ Stored as JSON under `RT:<refresh token>` with the idle TTL.
 
 ### Token issuance (password grant, opaque format)
 
-1. `POST /auth/grant-password/authenticate` binds `{email, password, grant_type}`; bind failure → `404` empty, validation failure → error pipeline.
-2. `ValidUsernamePassword` loads the password record via `FindPasswordByUsername` (matches `users.username` OR `users.email`, owned by [authentication](../authentication/guide.md)) and compares bcrypt hashes. `gorm.ErrRecordNotFound` → `400` with the "user not found / no password" message; other bcrypt/DB errors → error pipeline; mismatch → `400` "Email ou senha incorretos.".
+1. `POST /auth/grant-password/authenticate` binds `{email, password, grant_type}`; bind failure → `404` empty, validation failure → error pipeline. Before password verification, the shared login throttle reserves capacity for the canonical account ID and trusted client IP; Redis failure → `503` (fail-closed), active lock → generic `400` with remaining wait and password-recovery guidance, and full pending capacity → short retry without counting a failure.
+2. `ValidUsernamePassword` loads the password record via `FindPasswordByUsername` (matches `users.username` OR `users.email`, owned by [authentication](../authentication/guide.md)) and compares bcrypt hashes. Unknown account, missing password and wrong password all settle the reservation as a failed attempt and return the same generic `400` response; when the attempt activates a lock, the response includes `retry_after_seconds` and `Retry-After`. Other bcrypt/DB errors cancel the reservation and go to the error pipeline.
 3. `UserFindOneByUsername` loads the user; error → error pipeline. `!Active` → `403` (warning message, account not activated); `Blocked` → `403` (account blocked). Both states are checked even though the password was valid.
 4. `Oauth2GenerateAndSaveToken` generates the opaque pair (`uuid v4` + 35 random chars each), builds `Oauth2TokenData` with `ExpireDate`/`ExpiresIn` from `AccessTokenTTL`, and writes: the access-token key with the access TTL and the refresh-token key (unprefixed, legacy format) with the idle TTL. Config errors fail loudly — no token is written with a wrong deadline.
-5. Response `200` `{access_token, refresh_token, expires_in, user}`.
+5. On real login success, account-specific throttle history is cleared (the IP bucket remains until TTL to limit spraying). Response `200` `{access_token, refresh_token, expires_in, user}`.
 
 **JWT variant** (`Oauth2GenerateAndSaveTokenJWT`, used by the `oauth2_jwt` subplugin): the access token comes from the registered JWT generator (error if the subplugin is not installed) and is **not** stored in Redis; the refresh token is created already in the new format (`RT:` + `RTFAM:` index) so the first rotation simply continues the family. The returned `Oauth2TokenData` carries the JWT string as `AccessToken` and the generator's `expiresIn`.
 
@@ -166,6 +166,8 @@ All variables are read through the Bolo configuration (environment). TTL values 
 | `OAUTH2_STRICT_401` | `false` | `Strict401Enabled` | When true, unknown/expired Bearer tokens get an explicit `401` with `WWW-Authenticate` instead of continuing anonymous. |
 
 Code-driven behavior (not configurable): `expires_in` for opaque tokens equals the access TTL in seconds; access-token and refresh-token key prefixes are fixed empty strings; the claim-wait loop is fixed at 1 s timeout / 25 ms interval; the JWT access TTL is owned by the `oauth2_jwt` subplugin (`OAUTH2_JWT_TTL`), which also reuses `ParseTTL` for its own variables.
+
+Password-login throttling is shared with the session login and configured by the authentication feature: `AUTH_THROTTLE_REDIS_ADDR_WRITER` (fallback `SITE_OAUTH2_ADDR_WRITER`), `SITE_OAUTH2_DB`, and `SITE_OAUTH2_PASSWORD`; see [../authentication/spec.md](../authentication/spec.md#throttling-securityloginthrottlego). Hosts behind proxies must set a trusted Echo IP extractor; forwarding headers are ignored by default.
 
 ## Design decisions
 

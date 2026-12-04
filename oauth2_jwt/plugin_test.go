@@ -1,6 +1,9 @@
 package user_oauth2_jwt_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +13,9 @@ import (
 	user_models "github.com/go-bolo/user/models"
 	auth_oauth2_jwt "github.com/go-bolo/user/oauth2_jwt"
 	auth_oauth2_password "github.com/go-bolo/user/oauth2_password"
+	"github.com/google/uuid"
+	"github.com/labstack/echo/v4"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -139,6 +145,79 @@ func TestNovoAuthenticate_WrongPassword(t *testing.T) {
 	rec, _ := authenticateJWT(t, app, "jwt-test-9205@example.com", "senha-errada")
 	assert.Equal(http.StatusBadRequest, rec.Code)
 	assert.Contains(rec.Body.String(), "Email ou senha incorretos")
+}
+
+func TestJWTAuthenticateThrottleCoversFailuresAndResetsOnSuccess(t *testing.T) {
+	flushRedis()
+	app := newJWTTestApp(t, true)
+	wrongPassword := uuid.NewString()
+	knownPassword := uuid.NewString()
+	blockedPassword := uuid.NewString()
+	resetPassword := uuid.NewString()
+	known := createTestUser(t, app, 9220, knownPassword, true, false)
+	createTestUser(t, app, 9221, "", true, false)
+	blocked := createTestUser(t, app, 9222, blockedPassword, true, false)
+	reset := createTestUser(t, app, 9223, resetPassword, true, false)
+
+	loginAt := func(email, password, ip string) *httptest.ResponseRecorder {
+		payload, err := json.Marshal(map[string]string{
+			"grant_type": "password", "email": email, "password": password,
+		})
+		assert.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/auth/jwt/authenticate", bytes.NewReader(payload))
+		req.RemoteAddr = net.JoinHostPort(ip, "1234")
+		req.Header.Set(echo.HeaderContentType, "application/json")
+		rec := httptest.NewRecorder()
+		app.GetRouter().ServeHTTP(rec, req)
+		return rec
+	}
+
+	wrong := loginAt(known.Email, wrongPassword, "192.0.2.220")
+	unknown := loginAt("missing@example.com", wrongPassword, "192.0.2.221")
+	noPassword := loginAt("jwt-test-9221@example.com", wrongPassword, "192.0.2.222")
+	assert.Equal(t, http.StatusBadRequest, wrong.Code)
+	assert.Equal(t, http.StatusBadRequest, unknown.Code)
+	assert.Equal(t, http.StatusBadRequest, noPassword.Code)
+	assert.JSONEq(t, wrong.Body.String(), unknown.Body.String())
+	assert.JSONEq(t, wrong.Body.String(), noPassword.Body.String())
+
+	for i := 0; i < 3; i++ {
+		assert.Equal(t, http.StatusBadRequest, loginAt(blocked.Email, wrongPassword, "192.0.2.223").Code)
+	}
+	locked := loginAt(blocked.Email, blockedPassword, "192.0.2.223")
+	assert.Equal(t, http.StatusBadRequest, locked.Code)
+	var lockedBody struct {
+		RetryAfterSeconds int64 `json:"retry_after_seconds"`
+		Messages          []struct {
+			Message string `json:"message"`
+		} `json:"messages"`
+	}
+	assert.NoError(t, json.Unmarshal(locked.Body.Bytes(), &lockedBody))
+	assert.Positive(t, lockedBody.RetryAfterSeconds)
+	assert.Contains(t, lockedBody.Messages[0].Message, "redefina sua senha")
+	assert.NotContains(t, locked.Body.String(), "access_token")
+
+	assert.Equal(t, http.StatusBadRequest, loginAt(reset.Email, wrongPassword, "192.0.2.224").Code)
+	assert.Equal(t, http.StatusOK, loginAt(reset.Email, resetPassword, "192.0.2.225").Code)
+	assert.Equal(t, http.StatusBadRequest, loginAt(reset.Email, wrongPassword, "192.0.2.226").Code)
+	assert.Equal(t, http.StatusOK, loginAt(reset.Email, resetPassword, "192.0.2.226").Code)
+}
+
+func TestJWTAuthenticateThrottleFailsClosedWhenRedisIsUnavailable(t *testing.T) {
+	flushRedis()
+	app := newJWTTestApp(t, true)
+	plugin := app.GetPlugin("AuthOauth2JWT").(*auth_oauth2_jwt.Oauth2JWTPlugin)
+	failedRedis := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+	defer failedRedis.Close()
+	plugin.LoginThrottle.DBWriter = failedRedis
+
+	payload, err := json.Marshal(map[string]string{
+		"grant_type": "password", "email": "missing@example.com", "password": uuid.NewString(),
+	})
+	assert.NoError(t, err)
+	rec := doJSON(t, app, http.MethodPost, "/auth/jwt/authenticate", string(payload), "")
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "access_token")
 }
 
 func TestJWTMiddleware_RejectsInvalidAndExpiredWith401(t *testing.T) {

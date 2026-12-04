@@ -34,7 +34,7 @@ Components:
 - **Session plumbing** (`session.go`) — `SetUserSession` (stores `uid` in the `session` cookie-backed Redis session and applies `user_helpers.GetSessionOptions`) and `DeleteUserSession` (`uid = 0`, `MaxAge = -1`).
 - **Flash messages** (`flash.go`) — `FlashMessage{Type, Message, Field, Tag}` stored in session flashes under the `"messages"` key; used by the HTML flows.
 - **Models** — `PasswordModel` (`passwords` table, bcrypt) and `AuthTokenModel` (`authtokens` table, one-time tokens).
-- **Security package** — `LoginThrottle` (Redis counters) and `ReCAPTCHA` (Google siteverify client), not wired to routes inside this module.
+- **Security package** — Redis `LoginThrottle`, wired into session, OAuth2 opaque and OAuth2 JWT password logins, plus the optional Google reCAPTCHA v2/v3 verification client.
 
 Ownership note: `handlers.go` belongs to this feature area but contains only `UserSettingsHandler` (the JSON bootstrap payload served at `GET /user-settings`, registered by the **user** plugin, not the auth plugin — see [../user-management/guide.md](../user-management/guide.md)). It contains no route or middleware registration of its own. `handlers.go` does not reference any `FACEBOOK_*` configuration; all Facebook glue lives in `FacebookAuthController.go` and is documented in [../facebook-auth/guide.md](../facebook-auth/guide.md).
 
@@ -45,11 +45,11 @@ Routes below are exactly those registered by `AuthPlugin.BindRoutes`. Authentica
 | Method | Path | Auth / permission |
 | --- | --- | --- |
 | GET | `/login` | Public. Redirects `307` to `/` when already authenticated. Renders `auth/login`. |
-| POST | `/login` | Public. Body: `email` (username or e-mail, required), `password` (required), `remember_me` (bool, bound but unused). Errors re-render the login page with HTTP 400 + flash messages; success sets the session cookie and redirects `302` to `/`. |
+| POST | `/login` | Public. Body: `email` (username or e-mail, required), `password` (required), `remember_me` (bool, bound but unused). Wrong/unknown credentials and active locks render the same generic login error page; a lock includes remaining seconds and password-recovery guidance with `Retry-After`. Requests rejected only because all checks are in flight ask for a short retry without counting a failure. Redis throttle failure returns `503`. Success sets the session cookie and redirects `302` to `/`. |
 | GET | `/logout` | Public. Deletes the cookie session (`uid = 0`, `MaxAge = -1`), redirects `307` to `/`. |
 | POST | `/logout` | Same as GET `/logout`. |
 | GET | `/auth/change-password` | Authenticated session required (redirects `307` to `/` when anonymous). Renders `auth/change-password`. |
-| POST | `/auth/change-password` | Authenticated session required. Form/JSON body: `password` (current, optional), `newPassword` (required, min 3), `rNewPassword` (required, must equal `newPassword`). Re-renders the page with flash messages on error; sends `AuthChangePasswordEmail` on success. |
+| POST | `/auth/change-password` | Authenticated session required. Form/JSON body: `password` (current, optional), `newPassword` (required, at least 12 Unicode code points and at most 72 UTF-8 bytes; common-password denylist applies), `rNewPassword` (required, must equal `newPassword`). Password-policy rejection returns `422`; sends `AuthChangePasswordEmail` on success. |
 | GET | `/auth/logout` | Public. Revokes OAuth2 tokens when headers are present (see below); always returns `200` JSON `{}`. |
 | POST | `/auth/logout` | Same as GET. Optional header `X-Refresh-Token` (or body `{"refresh_token": "..."}`) revokes the refresh-token family (best-effort); optional `Authorization: Bearer <token>` deletes that access token. |
 | GET | `/auth/forgot-password` | Public. Renders `auth/forgot-password-request-with-identifier` (JSON response when `Accept: application/json`). |
@@ -57,10 +57,10 @@ Routes below are exactly those registered by `AuthPlugin.BindRoutes`. Authentica
 | GET | `/auth/:userID/forgot-password/reset` | Public. Query `t` = token. Validates user + token; renders `auth/forgot-password-reset-page`; `400` empty content if `userID`/`t` missing; `404` for blocked users or invalid tokens. |
 | POST | `/auth/:userID/forgot-password/reset` | Public. Same validations; binds/validates the request body but does **not** change the password (the change happens in `/api/v2/auth/forgot-password/process`). |
 | GET | `/auth/current` | Public. Returns `200` with the public view of the authenticated user (`UserModelPublic`) or `{}` when anonymous. |
-| POST | `/auth/:userID/new-password` | Permission `manage_users` required (else `403`). Body: `newPassword` (required, min 3), `rNewPassword` (required, must equal). We.js compatibility alias. Returns `200` `{}`. |
+| POST | `/auth/:userID/new-password` | Permission `manage_users` required (else `403`). Body: `newPassword` (required, at least 12 Unicode code points and at most 72 UTF-8 bytes; common-password denylist applies), `rNewPassword` (required, must equal). We.js compatibility alias. Returns `200` `{}` on success and `422` for policy rejection. |
 | POST | `/auth/:userID/set-password` | Same as `/auth/:userID/new-password`. |
-| POST | `/api/v2/auth/change-password` | Authenticated user required (else `403`). Same body/validation as `POST /auth/change-password`; wrong current password → `422`; success → `200` `{"messages":[...]}`. |
-| POST | `/api/v2/auth/forgot-password/process` | Public + valid reset token. Body: `token` (required), `userID` (required, JSON number), `newPassword` (required, min 3), `rNewPassword` (required, must equal), `redirectOnSucess` (optional URL). Invalid token → `400`; success consumes the token, sends `AuthChangePasswordEmail` and returns `200` `{"messages":[...]}` or redirects `302` to `redirectOnSucess`. |
+| POST | `/api/v2/auth/change-password` | Authenticated user required (else `403`). Same body/validation as `POST /auth/change-password`; current-password or new-password policy failure → `422`; success → `200` `{"messages":[...]}`. |
+| POST | `/api/v2/auth/forgot-password/process` | Public + valid reset token. Body: `token` (required), `userID` (required, JSON number), `newPassword` (required; shared password policy), `rNewPassword` (required, must equal), `redirectOnSucess` (optional local path beginning with a single `/`). Invalid token or unsafe destination → `400`; password-policy rejection → `422` without consuming the token; success consumes the token, sends `AuthChangePasswordEmail` and returns `200` `{"messages":[...]}` when destination is absent or redirects `302` to the local path. |
 | POST | `/auth/facebook/app-login-code` | Public. Facebook app-code login; implemented by `FacebookAuthController` — documented in [../facebook-auth/guide.md](../facebook-auth/guide.md). |
 
 Global middleware applied to all routes (including the table above): `session.Middleware` (Redis store) and `sessionAuthenticationMiddleware`, which skips paths prefixed with `/health` or `/public`.
@@ -87,6 +87,8 @@ Behavior:
 
 `ValidUsernamePassword(username, password)` loads the password record by username/e-mail and compares with bcrypt; returns `(false, nil)` on mismatch and surfaces `bcrypt.ErrMismatchedHashAndPassword` to callers for special-casing.
 
+New-password writes use one policy enforced by `security.ValidateNewPassword` and `PasswordModel.Generate`: at least 12 Unicode code points, at most 72 UTF-8 bytes (bcrypt's effective limit), and rejection of exact case-insensitive matches in the embedded maintained `security/common_passwords.txt` list. Passphrases and spaces are allowed; no composition rules are imposed. The same check is applied by self-service HTML/API change, both administrative aliases and reset before persistence/token consumption. Existing password hashes remain valid for authentication until changed.
+
 ### `AuthTokenModel` — table `authtokens`
 
 | Column | Type | Notes |
@@ -112,14 +114,14 @@ Behavior:
 ### Session state
 
 - Cookie name: `session` (gorilla/echo-contrib session), stored in Redis via `redisstore/v9`.
-- Value key: `uid` (string user ID). Helper `SessionData{UserID string}` marshals the same shape as JSON.
-- Cookie options from `user_helpers.GetSessionOptions`: `Path` = `SITE_SESSION_PATH` (default `/`), `MaxAge` = `SITE_SESSION_MAX_AGE` (default `604800` = 7 days), `HttpOnly` = `SITE_SESSION_HTTP_ONLY` (default `false`); `Secure` forced `true` when `ENV == "production"`.
+- Value keys: `uid` (string user ID) and `passwordHash` (server-side password-version marker). Helper `SessionData{UserID string}` marshals the same shape as JSON for its standalone use.
+- Cookie options from `user_helpers.GetSessionOptions`: `Path` = `SITE_SESSION_PATH` (default `/`), `MaxAge` = `SITE_SESSION_MAX_AGE` (default `604800` = 7 days), `HttpOnly = true` regardless of `SITE_SESSION_HTTP_ONLY`, `SameSite = Lax`, and `Secure = true` when `GO_ENV == "production"`. These options are applied on login, session re-save and session deletion/expiry; local development remains usable over HTTP.
 
 ### Login throttle state — Redis (package `user/security`)
 
-- `LoginThrottleStatus{Key, Count int, WaitTime int64}` serialized as JSON; `WaitTime` is a Unix timestamp.
-- Key: `<RealIP>_<userID>`.
-- Written with a TTL of `ResetTime` (10 minutes); thresholds: `MaxErrors = 3`, lockout `WaitTime = 10 minutes`.
+- Before password verification, one Redis Lua operation reserves a slot in account and IP pending-attempt sorted sets. The account key uses the canonical user ID when the submitted username/e-mail resolves to a user; unknown identifiers use a normalized fallback. Keys contain SHA-256 digests, not raw identifiers.
+- `MaxErrors` limits prior failures plus in-flight checks for both account and IP. A confirmed credential failure atomically releases its reservation and increments both hash counters; the third actual failure starts `blocked_until` for `WaitTime`. Late results from already-admitted checks do not extend an active lock. If pending capacity is full but no lock is active, the endpoint asks for a one-second retry without counting a failure.
+- Abandoned reservations expire after a two-minute lease and are pruned on the next admission check. Success releases its reservation and clears only account failures, preserving shared IP history. A valid password reset clears the account failures and gives that account a one-hour exception to an active IP lock; IP history remains for other accounts. Defaults: `MaxErrors = 3`, `ResetTime = 10 minutes`, and `WaitTime = 10 minutes` (package-level tunables).
 
 ### Flash message
 
@@ -169,7 +171,7 @@ Two independent endpoints:
 ### Session middleware details
 
 - Skips `/health*` and `/public*` prefixes.
-- `production` env forces `Secure` on the session cookie.
+- `GO_ENV=production` forces `Secure` on the session cookie; the options helper ensures login and every save path use it.
 - When the session has no `uid` but the `session` cookie still exists, the cookie is expired (set to one year in the past) to clean up stale cookies.
 - When `SITE_SESSION_RESAVE` is true (default) and the method is `GET`, the session is re-saved with fresh options, refreshing the sliding window (MaxAge) on activity.
 
@@ -179,20 +181,23 @@ Two independent endpoints:
    - Unknown e-mail: JSON mode answers `200` with a generic "if the email is correct..." success message; HTML mode simply re-renders the request page (anti-enumeration).
    - Blocked user: `404` `auth.forgot-password.user.not-found`.
    - Existing user: `CreateAuthToken(userID, "resetPassword")` and, when the `emails` plugin is installed, `SendRequestResetPasswordEmail` builds `AuthResetPasswordEmail` (variables `userName`/`displayName`, `siteName`, `siteUrl`, `resetPasswordUrl`, `token`) and queues it.
-   - If queuing fails, a warning response message is added and the reset URL is logged (`logrus.Warn`) so operators can recover the flow.
+   - If queuing fails, a warning response message is added; token and reset URL are not written to application logs.
 2. **Reset page** — `GET /auth/:userID/forgot-password/reset?t=<token>`:
    - `400` (empty body) when `userID` or `t` is missing; redirect `307` to `/auth/forgot-password` when the user does not exist; `404` for blocked users; `404` `auth.forgot-password.token.not-found` for invalid/expired tokens.
    - Valid token: renders `auth/forgot-password-reset-page`.
    - `POST` on this page only binds/validates the body; it does not alter the password.
 3. **Process** — `POST /api/v2/auth/forgot-password/process` with `token`, `userID`, `newPassword`, `rNewPassword`, optional `redirectOnSucess`:
-   - Invalid token → `400` `auth.forgot-password.token.invalid`.
-   - Success: `UserModel.SetPassword` (bcrypt update), the token record is hard-deleted (single use), `AuthChangePasswordEmail` is sent asynchronously, success message `Senha alterada com sucesso` is returned (JSON `200`) or the client is redirected `302` to `redirectOnSucess`.
+    - Invalid token → `400` `auth.forgot-password.token.invalid`.
+    - A supplied `redirectOnSucess` is validated before password write or token consumption. Only a local path beginning with one `/` is accepted; scheme/authority, `//`, backslashes, controls, and encoded/ambiguous variants return `400`.
+    - Password-policy rejection returns `422` without changing the password hash or consuming the token.
+    - Reset tokens are valid for one hour from creation and only tokens with type `resetPassword` are accepted. Expired, invalid, and other token types cannot change the password.
+    - Success: `UserModel.SetPassword` (bcrypt update), the token record is hard-deleted (single use), existing cookie sessions are invalidated by their password-hash version, the account lock is cleared and the account receives a one-hour exception to an active shared-IP lock (IP history itself is preserved), `AuthChangePasswordEmail` is sent asynchronously, success message `Senha alterada com sucesso` is returned (JSON `200`) when no destination is supplied or the client is redirected `302` to the validated local path.
 
 ### Change own password
 
 - HTML (`GET/POST /auth/change-password`) and JSON (`POST /api/v2/auth/change-password`) share the same rules:
   - Requires an authenticated user (HTML: flash + page render with 403 status; JSON: `403` `bolo.HTTPError`).
-  - Body: `password` (current; optional), `newPassword` (required, min 3), `rNewPassword` (must match).
+  - Body: `password` (current; optional), `newPassword` (required; at least 12 Unicode code points, at most 72 UTF-8 bytes, not in the common-password denylist), `rNewPassword` (must match).
   - If `password` is empty, the change is allowed **only** when the user has no password record yet (`FindPasswordByUserID` returns `ID == 0`), i.e. setting an initial password; otherwise `422` `invalid password`.
   - If `password` is provided it is verified with `UserModel.ValidPassword`; wrong password → `422` (`Senha inválida, a senha atual está errada` / `Invalid password, current password is wrong`).
   - Success: bcrypt update, async `AuthChangePasswordEmail` notification; HTML re-renders the page with `passwordChanged = true`; JSON returns `200` `EmptySuccessResponse` with success message `Senha alterada com sucesso`.
@@ -203,12 +208,13 @@ Two independent endpoints:
 
 ### Throttling (`security/loginThrottle.go`)
 
-- `NewLoginThrottle(app)` builds writer/reader Redis clients from `SITE_OAUTH2_DB` (default `1`) and `AUTH_THROTTLE_REDIS_ADDR_WRITER` / `AUTH_THROTTLE_REDIS_ADDR_READER` (default `127.0.0.1:6379`).
-- Registry key: `BuildKey(ip, userID) = ip + "_" + userID`, value = `LoginThrottleStatus` JSON with a 10-minute TTL (`ResetTime`) on every write.
-- `CanLogin` — allowed when no registry exists or `now > WaitTime`; denied otherwise (and a denied check increments `Count` via `OnError`, re-arming lockout at `Count >= MaxErrors`).
-- `OnLoginFail` — creates the registry on first failure with `Count = 0` (no increment on the very first record); subsequent failures increment and, at `Count >= 3`, set `WaitTime = now + 10 min` (lockout).
-- `OnLoginSuccess` — resets `Count` and `WaitTime` when a registry exists.
-- **Not wired into any handler in this module** — it is offered as a library (interface `LoginThrottleInterface`) and is exercised only by `security/loginThrottle_test.go` using `redismock` (tests confirm the "locked by count" denial and the fail/record flow).
+- `NewLoginThrottle(app)` creates one Redis client per owning auth plugin (not per attempt), using `AUTH_THROTTLE_REDIS_ADDR_WRITER` or `SITE_OAUTH2_ADDR_WRITER`, `SITE_OAUTH2_DB` and `SITE_OAUTH2_PASSWORD`; the writer is used for checks and updates to avoid stale replica reads.
+- Before password verification, `BeginLogin` atomically reserves capacity in account and IP pending-attempt sorted sets. The account key uses the canonical user ID for known usernames/e-mails, so aliases and client IPs share the same account limit. Unknown identifiers use a normalized fallback. At most `MaxErrors` combined failures plus in-flight checks are admitted for an account/IP. Expired reservations are pruned automatically; the two-minute lease bounds abandoned in-flight checks.
+- A credential failure atomically releases its reservation and increments the account/IP failure counters. The third real failure starts `WaitTime`; already-admitted concurrent failures do not extend an active lock. When pending capacity is full but no lock is active, new requests receive a one-second retry response without counting as failures. Success or non-credential errors release the reservation; success also clears only the account bucket, preserving IP history for spraying protection.
+- `POST /login`, `POST /auth/grant-password/authenticate`, and `POST /auth/jwt/authenticate` check before password verification and count wrong passwords, unknown accounts and missing password records. Once blocked, responses include the remaining wait in seconds and direct the user to password recovery; API responses also include `retry_after_seconds`. A successful password reset clears the account throttle and grants that account a one-hour exception to the shared IP lock, without deleting IP history for other accounts.
+- Wrong credentials and active account/IP throttles share a generic response; pending-capacity responses ask the client to retry shortly without password-reset guidance. Redis errors fail closed with HTTP 503.
+- IP extraction uses the host-configured Echo `IPExtractor` when present; otherwise it uses `RemoteAddr` directly and ignores arbitrary forwarding headers. Hosts behind proxies must configure a trusted extractor.
+- Plugin-owned clients are closed on the `close` lifecycle event. Concurrent reservation limits, reservation expiry, TTL expiry and storage failures are covered with miniredis without wall-clock sleeps.
 
 ### reCAPTCHA (`security/recaptcha.go`)
 
@@ -231,12 +237,12 @@ Environment/configuration variables read by this feature (via `bolo` configurati
 | `SITE_SESSION_RESAVE` | `true` | `AuthPlugin.bindMiddlewares` / `sessionAuthenticationHandler` | Re-save the session on GET requests (sliding expiration). |
 | `SITE_SESSION_PATH` | `/` | `GetSessionOptions` | Session cookie path. |
 | `SITE_SESSION_MAX_AGE` | `604800` (7 days) | `GetSessionOptions` | Session cookie MaxAge (seconds). |
-| `SITE_SESSION_HTTP_ONLY` | `false` | `GetSessionOptions` | Session cookie HttpOnly flag. |
+| `SITE_SESSION_HTTP_ONLY` | ignored (`HttpOnly=true`) | `GetSessionOptions` | Deprecated/ignored; the session cookie is always HttpOnly. |
 | `SITE_OAUTH2_DB` | `1` | `NewLoginThrottle` | Redis DB index for login-throttle counters. |
-| `AUTH_THROTTLE_REDIS_ADDR_WRITER` | `127.0.0.1:6379` | `NewLoginThrottle` | Redis address for throttle writes. |
-| `AUTH_THROTTLE_REDIS_ADDR_READER` | `127.0.0.1:6379` | `NewLoginThrottle` | Redis address for throttle reads. |
+| `AUTH_THROTTLE_REDIS_ADDR_WRITER` | `SITE_OAUTH2_ADDR_WRITER` (then `127.0.0.1:6379`) | `NewLoginThrottle` | Redis primary for atomic login throttle checks and updates. |
+| `AUTH_THROTTLE_REDIS_ADDR_READER` | ignored | `NewLoginThrottle` | Legacy setting; throttle reads use the writer to avoid stale checks. |
 
-Additional code-driven behavior (not configurable by env): session cookie `Secure = true` when `ENV == "production"`; cookie name is fixed (`session`); session value key is fixed (`uid`).
+Additional code-driven behavior (not configurable by env): session cookie `HttpOnly = true` and `SameSite = Lax`; `Secure = true` when `GO_ENV == "production"` and false otherwise; cookie name is fixed (`session`); session value keys include `uid` and the password-hash version. Existing sessions without that version marker are invalidated after deployment.
 
 `handlers.go` (`UserSettingsHandler`, served at `GET /user-settings` by the user plugin) also reads `SITE_NAME`, `DEFAULT_LOCALE`, `PAGER_LIMIT` and `PAGER_LIMIT_MAX`; those belong to the users feature (see [../user-management/guide.md](../user-management/guide.md)) and are listed here only for completeness of the owned file.
 
@@ -248,11 +254,12 @@ Additional code-driven behavior (not configurable by env): session cookie `Secur
 - **Single global authentication middleware** that skips only `/health` and `/public`; authentication state is pushed into the Bolo `RequestContext` (`IsAuthenticated`, `AuthenticatedUser`, roles) so handlers and permission checks stay strategy-agnostic. The middleware yields to any strategy that already authenticated the request.
 - **Sliding sessions**: sessions are re-saved with fresh options on GET requests when `SITE_SESSION_RESAVE` is enabled, extending `SITE_SESSION_MAX_AGE` on activity.
 - **Bcrypt (default cost) with passwords in a dedicated `passwords` table**, joined to `users` by username **or** e-mail — the login identifier accepts both.
-- **One-time reset tokens** in the `authtokens` table: 35-character random tokens, `isValid` flag, hard delete (`Unscoped`) on use, and configurable reset-page prefixes (`ResetPrefixNames`) so host apps can point the e-mail link to their own frontends.
+- **One-time reset tokens** in the `authtokens` table: 35-character random tokens, restricted to the `resetPassword` type, valid for one hour, hard delete (`Unscoped`) on use, and configurable reset-page prefixes (`ResetPrefixNames`) so host apps can point the e-mail link to their own frontends.
 - **Anti-enumeration on forgot-password**: unknown e-mails get the same generic success response in JSON mode; only the e-mail delivery reveals account existence.
 - **Dual logout**: the cookie-session logout (`/logout`) and the API logout (`/auth/logout`) which also revokes OAuth2 access/refresh tokens (glue with [../oauth2-password/guide.md](../oauth2-password/guide.md)); token revocation failures never fail the logout response.
 - **Flash messages for HTML flows, response messages for JSON flows**; the `http-error` event converts `bolo.HTTPError` and validation errors into flash messages so HTML pages can render them.
-- **Reusable security primitives**: `LoginThrottle` (per IP+user Redis counters with TTL) and `ReCAPTCHA` (v2/v3 with score/action/hostname checks) exposed as a package, with interfaces (`netClient`, `clock`, `LoginThrottleInterface`, `DBRedisInterface`) designed for test doubles.
+- **Login protection**: atomic Redis throttle by canonical account ID and trusted/direct IP across `/login`, `/auth/grant-password/authenticate` and `/auth/jwt/authenticate`; Redis failure returns `503`, blocked responses include remaining seconds and password recovery guidance, successful login clears the account bucket while IP history remains until TTL, and password reset clears the account bucket while granting that account a one-hour exception to the IP lock. `ReCAPTCHA` remains an optional standalone v2/v3 client.
+- **Password creation policy**: at least 12 Unicode code points, at most 72 UTF-8 bytes, local maintained common-password denylist, passphrases allowed, and no composition requirement; existing hashes remain valid until changed.
 - **Backwards compatibility**: We.js-compatible route `POST /auth/:userID/new-password` and the legacy `redistore` close path are kept.
 - **E-mail decoupling**: templates are registered at bootstrap and consumed through the `emails` plugin (`QueueToSend`/`SendEmailAsync`), keeping auth handlers free of transport concerns.
 
@@ -261,17 +268,15 @@ Additional code-driven behavior (not configurable by env): session cookie `Secur
 Code-supported observations that need human review:
 
 1. **`migrations/auth/` is empty.** The feature's tables (`users`, `passwords`, `authtokens`) are created by `migrations/user/00001_init.go` via `UserPlugin.GetMigrations()`. The empty `migrations/auth/` directory looks like a leftover; its intended purpose is unclear. The `passwords` migration creates an `active` column that the Go model does not map.
-2. **`LoginThrottle` is not integrated with login.** No handler in this module calls `CanLogin`/`OnLoginFail`/`OnLoginSuccess` — only tests do. The intended integration point (password login? OAuth2 password grant?) is undocumented.
-3. **`ReCAPTCHA` is not integrated either**, and `security/recaptcha_test.go` is entirely commented out, so the client is untested as shipped.
-4. **`SessionDBReader` is created but unused** in this module's request path; the session store is built exclusively on `SessionDBWriter`. Reads/writes go through one client despite the writer/reader configuration.
-5. **Throttle quirks**: `SetAccessRegistry` writes through the *reader* client and swallows write errors (returns `nil`); the first `OnLoginFail` stores `Count = 0` (the counter effectively starts on the second failure); a denied `CanLogin` also increments the counter.
-6. **`remember_me` is accepted but unused** by `SessionController.Login` — all sessions get the same `SITE_SESSION_MAX_AGE`.
-7. **Signup has no route.** `AuthController.Signup` (creates users with `Active = false` and username validation `^[A-Za-z0-9_-]{2,30}$`) is not registered in `BindRoutes`; `AuthController_test.go` invokes the controller method directly against `POST /auth/signup`. `Activate` and the other stub handlers (`ForgotPasswordRequest`, `CheckIfResetPasswordTokenIsValid`, `ForgotPasswordUpdate`, `UpdatePassword`) return `501 not implemented` and are routed nowhere.
-8. **`POST /auth/:userID/forgot-password/reset` does not reset the password.** It only validates user + token and binds a body whose shape (`ForgotPasswordChange_RequestBody` with required `email`) looks wrong for a reset page; the actual change happens in `/api/v2/auth/forgot-password/process`. This looks like an incomplete step-2 implementation.
-9. **Misleading internal error text**: in change-own-password, the `422 invalid password` branch that triggers when the current password is empty but a password record *exists* logs internal message "password record not found". Observable behavior (422) is documented; the internal message is inconsistent.
-10. **`/auth/current` for anonymous users returns `{}`** (empty map), not a user-shaped object — clients must handle both shapes (confirmed by tests asserting body `{}\n`).
-11. **`OnClose` closes only legacy `redistore.RediStore`**; the active `redisstore/v9` store is not closed on shutdown.
-12. **`AccontActivationEmail`** template name contains a typo and is kept as-is; any consumer must reference the misspelled name.
-13. **Login error specialization**: `ValidUsernamePassword` surfaces `bcrypt.ErrMismatchedHashAndPassword`, which `Login` maps to a generic wrong-credentials flash; the distinction exists mainly to separate "user/password record not found" from mismatched hash.
-14. **Forgot-password step 1 looks up users by username OR e-mail** (`UserFindOneByUsername`), but the field is validated as an e-mail format — users whose username is not an e-mail can only be found if their username string coincidentally matches; behavior for username-only login on this endpoint is untested.
-15. **`SITE_SESSION_ADDR_WRITER`/`READER` have no defaults** — an unset value produces a Redis client with an empty address; failure mode at runtime is untested in this module.
+2. **`ReCAPTCHA` is not integrated**, and `security/recaptcha_test.go` is entirely commented out, so the client is untested as shipped.
+3. **`SessionDBReader` is created but unused** in this module's request path; the session store is built exclusively on `SessionDBWriter`. Reads/writes go through one client despite the writer/reader configuration.
+4. **`remember_me` is accepted but unused** by `SessionController.Login` — all sessions get the same `SITE_SESSION_MAX_AGE`.
+5. **Signup has no route.** `AuthController.Signup` (creates users with `Active = false` and username validation `^[A-Za-z0-9_-]{2,30}$`) is not registered in `BindRoutes`; `AuthController_test.go` invokes the controller method directly against `POST /auth/signup`. `Activate` and the other stub handlers (`ForgotPasswordRequest`, `CheckIfResetPasswordTokenIsValid`, `ForgotPasswordUpdate`, `UpdatePassword`) return `501 not implemented` and are routed nowhere.
+6. **`POST /auth/:userID/forgot-password/reset` does not reset the password.** It only validates user + token and binds a body whose shape (`ForgotPasswordChange_RequestBody` with required `email`) looks wrong for a reset page; the actual change happens in `/api/v2/auth/forgot-password/process`. This looks like an incomplete step-2 implementation.
+7. **Misleading internal error text**: in change-own-password, the `422 invalid password` branch that triggers when the current password is empty but a password record *exists* logs internal message "password record not found". Observable behavior (422) is documented; the internal message is inconsistent.
+8. **`/auth/current` for anonymous users returns `{}`** (empty map), not a user-shaped object — clients must handle both shapes (confirmed by tests asserting body `{}\n`).
+9. **`OnClose` closes only legacy `redistore.RediStore`**; the active `redisstore/v9` store is not closed on shutdown.
+10. **`AccontActivationEmail`** template name contains a typo and is kept as-is; any consumer must reference the misspelled name.
+11. **Login error specialization**: `ValidUsernamePassword` still distinguishes lookup/mismatch causes internally, but session, opaque OAuth2 and JWT HTTP login responses are generic for unknown, passwordless and incorrect credentials.
+12. **Forgot-password step 1 looks up users by username OR e-mail** (`UserFindOneByUsername`), but the field is validated as an e-mail format — users whose username is not an e-mail can only be found if their username string coincidentally matches; behavior for username-only login on this endpoint is untested.
+13. **`SITE_SESSION_ADDR_WRITER`/`READER` have no defaults** — an unset value produces a Redis client with an empty address; failure mode at runtime is untested in this module.

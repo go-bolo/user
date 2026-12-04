@@ -2,6 +2,7 @@ package user_oauth2_password
 
 import (
 	"github.com/go-bolo/bolo"
+	"github.com/go-bolo/user/security"
 	"github.com/gookit/event"
 	"github.com/sirupsen/logrus"
 )
@@ -9,7 +10,8 @@ import (
 type Oauth2PasswordPlugin struct {
 	bolo.Pluginer
 
-	Name string
+	Name          string
+	LoginThrottle *security.LoginThrottle
 }
 
 func (p *Oauth2PasswordPlugin) GetName() string {
@@ -18,6 +20,7 @@ func (p *Oauth2PasswordPlugin) GetName() string {
 
 func (p *Oauth2PasswordPlugin) Init(app bolo.App) error {
 	logrus.Debug(p.GetName() + ".Init Running")
+	p.LoginThrottle = security.NewLoginThrottle(app)
 
 	app.GetEvents().On("configuration", event.ListenerFunc(func(e event.Event) error {
 		InitStorage(app)
@@ -30,6 +33,10 @@ func (p *Oauth2PasswordPlugin) Init(app bolo.App) error {
 
 	app.GetEvents().On("bindRoutes", event.ListenerFunc(func(e event.Event) error {
 		return p.BindRoutes(app)
+	}), event.Normal)
+
+	app.GetEvents().On("close", event.ListenerFunc(func(e event.Event) error {
+		return p.LoginThrottle.Close()
 	}), event.Normal)
 
 	return nil

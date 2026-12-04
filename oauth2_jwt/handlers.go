@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/go-bolo/bolo"
 	user_models "github.com/go-bolo/user/models"
 	user_oauth2_password "github.com/go-bolo/user/oauth2_password"
+	"github.com/go-bolo/user/security"
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
@@ -28,6 +30,7 @@ type authenticationJWTJSONResponse struct {
 
 type authenticationJWTJSONResponseError struct {
 	bolo.BaseErrorResponse
+	RetryAfterSeconds int64 `json:"retry_after_seconds,omitempty"`
 }
 
 // loginActivityHook é o callback de PluginCfgs.OnLoginActivity (paridade
@@ -56,6 +59,10 @@ func registerLoginActivity(userID uint64) {
 func AuthenticationJWTHandler(c echo.Context) error {
 	var body oauth2PasswordRequestBody
 	ctx := c.(*bolo.RequestContext)
+	plugin, ok := ctx.App.GetPlugin("AuthOauth2JWT").(*Oauth2JWTPlugin)
+	if !ok || plugin.LoginThrottle == nil {
+		return throttleUnavailableError(security.ErrThrottleUnavailable)
+	}
 
 	if err := c.Bind(&body); err != nil {
 		return c.NoContent(http.StatusNotFound)
@@ -65,42 +72,53 @@ func AuthenticationJWTHandler(c echo.Context) error {
 		return err
 	}
 
+	identifier, err := user_models.LoginThrottleIdentifier(body.Email)
+	if err != nil {
+		return throttleUnavailableError(err)
+	}
+	attempt, err := plugin.LoginThrottle.BeginLogin(identifier, c)
+	if err != nil {
+		return throttleUnavailableError(err)
+	}
+	if !attempt.Allowed {
+		return invalidJWTLogin(c, attempt.RetryAfter, attempt.Locked)
+	}
+
 	valid, err := user_oauth2_password.ValidUsernamePassword(body.Email, body.Password)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			result := authenticationJWTJSONResponseError{}
-			result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
-				Status:  "danger",
-				Message: "Usuário não encontrado ou não possuí senha cadastrada.",
-			})
-			return c.JSON(400, &result)
+			return recordJWTLoginFailure(c, plugin.LoginThrottle, identifier, attempt.ReservationID)
 		}
 
 		logrus.WithFields(logrus.Fields{
 			"error": fmt.Sprintf("%+v\n", err),
 		}).Error("Unknow error", err)
+		if cancelErr := plugin.LoginThrottle.CancelLoginAttempt(identifier, c, attempt.ReservationID); cancelErr != nil {
+			return throttleUnavailableError(cancelErr)
+		}
 		return err
 	}
 
 	if !valid {
-		result := authenticationJWTJSONResponseError{}
-		result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
-			Status:  "danger",
-			Message: "Email ou senha incorretos.",
-		})
-		return c.JSON(400, &result)
+		return recordJWTLoginFailure(c, plugin.LoginThrottle, identifier, attempt.ReservationID)
 	}
 
 	var userRecord user_models.UserModel
 
 	err = user_models.UserFindOneByUsername(body.Email, &userRecord)
 	if err != nil {
+		if cancelErr := plugin.LoginThrottle.CancelLoginAttempt(identifier, c, attempt.ReservationID); cancelErr != nil {
+			return throttleUnavailableError(cancelErr)
+		}
 		return err
 	}
 
 	// Mesma semântica do grant-password: inativo/bloqueado não recebe par de
 	// tokens, mesmo com senha válida.
 	if !userRecord.Active {
+		if err := plugin.LoginThrottle.CancelLoginAttempt(identifier, c, attempt.ReservationID); err != nil {
+			return throttleUnavailableError(err)
+		}
 		result := authenticationJWTJSONResponseError{}
 		result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
 			Status:  "warning",
@@ -110,6 +128,9 @@ func AuthenticationJWTHandler(c echo.Context) error {
 	}
 
 	if userRecord.Blocked {
+		if err := plugin.LoginThrottle.CancelLoginAttempt(identifier, c, attempt.ReservationID); err != nil {
+			return throttleUnavailableError(err)
+		}
 		result := authenticationJWTJSONResponseError{}
 		result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
 			Status:  "danger",
@@ -120,7 +141,13 @@ func AuthenticationJWTHandler(c echo.Context) error {
 
 	data, err := user_oauth2_password.Oauth2GenerateAndSaveTokenJWT(ctx, &userRecord)
 	if err != nil {
+		if cancelErr := plugin.LoginThrottle.CancelLoginAttempt(identifier, c, attempt.ReservationID); cancelErr != nil {
+			return throttleUnavailableError(cancelErr)
+		}
 		return err
+	}
+	if err := plugin.LoginThrottle.CompleteLoginSuccess(identifier, c, attempt.ReservationID); err != nil {
+		return throttleUnavailableError(err)
 	}
 
 	registerLoginActivity(userRecord.ID)
@@ -133,6 +160,44 @@ func AuthenticationJWTHandler(c echo.Context) error {
 	}
 
 	return c.JSON(200, &resp)
+}
+
+func recordJWTLoginFailure(c echo.Context, throttle *security.LoginThrottle, identifier, reservationID string) error {
+	if err := throttle.RecordLoginFailure(identifier, c, reservationID); err != nil {
+		return throttleUnavailableError(err)
+	}
+	remaining, err := throttle.WaitTimeRemaining(identifier, c)
+	if err != nil {
+		return throttleUnavailableError(err)
+	}
+	return invalidJWTLogin(c, remaining, remaining > 0)
+}
+
+func invalidJWTLogin(c echo.Context, remaining time.Duration, locked bool) error {
+	result := authenticationJWTJSONResponseError{}
+	message := "Email ou senha incorretos."
+	if remaining > 0 {
+		result.RetryAfterSeconds = int64((remaining + time.Second - 1) / time.Second)
+		c.Response().Header().Set("Retry-After", fmt.Sprint(result.RetryAfterSeconds))
+		if locked {
+			message = fmt.Sprintf("Email ou senha incorretos. Aguarde %d segundos para tentar novamente ou redefina sua senha.", result.RetryAfterSeconds)
+		} else {
+			message = fmt.Sprintf("Uma tentativa de login está sendo verificada. Tente novamente em %d segundo(s).", result.RetryAfterSeconds)
+		}
+	}
+	result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
+		Status:  "danger",
+		Message: message,
+	})
+	return c.JSON(http.StatusBadRequest, &result)
+}
+
+func throttleUnavailableError(err error) error {
+	return &bolo.HTTPError{
+		Code:     http.StatusServiceUnavailable,
+		Message:  "Authentication temporarily unavailable",
+		Internal: err,
+	}
 }
 
 type refreshTokenRequestBody struct {

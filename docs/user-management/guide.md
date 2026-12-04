@@ -54,7 +54,7 @@ Permission enforcement is done inside the handlers via `ctx.Can(permission)`, wh
 | `find_user` | `GET /api/user`, `GET /api/user/count`, `GET /api/user/:id` (and page variants) |
 | `update_user` | `POST|PATCH|PUT /api/user/:id` |
 | `delete_user` | `DELETE /api/user/:id` |
-| `manage_users` | `POST /acl/user/:userID/roles` |
+| `manage_users` | `GET /acl/permission`, `POST /acl/user/:userID/roles` |
 
 The Bolo framework grants every permission to the `"administrator"` role. Additionally, on find/update/delete, if the authenticated user is the record itself, the `"owner"` role is appended to the request roles before the permission check.
 
@@ -67,7 +67,7 @@ curl "http://localhost:8080/api/user?limit=20&page=1&q=alberto"
 # Get one user
 curl "http://localhost:8080/api/user/42"
 
-# Create a user (username is forced to a new UUID)
+# Create a user (email is stored; username is forced to a new UUID)
 curl -X POST http://localhost:8080/api/user \
   -H "Content-Type: application/json" \
   -d '{"user":{"email":"a@b.com","displayName":"Alberto"}}'
@@ -83,7 +83,8 @@ curl -X POST http://localhost:8080/acl/user/42/roles \
   -d '{"userRoles":["authenticated","moderator"]}'
 
 # Read the app roles/permissions map used by admin UIs
-curl http://localhost:8080/acl/permission
+curl http://localhost:8080/acl/permission \
+  -H "Authorization: Bearer ${ADMIN_ACCESS_TOKEN}"
 ```
 
 ### Template functions

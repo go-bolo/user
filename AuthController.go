@@ -3,7 +3,10 @@ package user
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/go-bolo/bolo"
 	"github.com/go-bolo/emails"
@@ -12,6 +15,7 @@ import (
 	auth_helpers "github.com/go-bolo/user/helpers"
 	user_models "github.com/go-bolo/user/models"
 	auth_oauth2_password "github.com/go-bolo/user/oauth2_password"
+	"github.com/go-bolo/user/security"
 	"github.com/labstack/echo/v4"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
@@ -51,7 +55,7 @@ type SignupResponse struct {
 }
 
 type SetPasswordBody struct {
-	NewPassword  string `json:"newPassword,omitempty" validate:"required,min=3"`
+	NewPassword  string `json:"newPassword,omitempty" validate:"required"`
 	RNewPassword string `json:"rNewPassword,omitempty" validate:"required,eqfield=NewPassword"`
 }
 
@@ -62,7 +66,7 @@ func (b *SetPasswordBody) ToJSON() string {
 
 type ChangeOwnPasswordBody struct {
 	Password     string `json:"password,omitempty" form:"password"`
-	NewPassword  string `json:"newPassword,omitempty" form:"newPassword" validate:"required,min=3"`
+	NewPassword  string `json:"newPassword,omitempty" form:"newPassword" validate:"required"`
 	RNewPassword string `json:"rNewPassword,omitempty" form:"rNewPassword" validate:"required,eqfield=NewPassword"`
 }
 
@@ -271,6 +275,9 @@ func (ctl *AuthController) ChangeOwnPasswordApi(c echo.Context) error {
 	if err := c.Validate(&body); err != nil {
 		return err
 	}
+	if err := validateNewPassword(body.NewPassword); err != nil {
+		return err
+	}
 
 	record := ctx.AuthenticatedUser.(*user_models.UserModel)
 
@@ -371,6 +378,9 @@ func (ctl *AuthController) ChangeOwnPassword(c echo.Context) error {
 	if err := c.Validate(&body); err != nil {
 		return err
 	}
+	if err := validateNewPassword(body.NewPassword); err != nil {
+		return err
+	}
 
 	record := ctx.AuthenticatedUser.(*user_models.UserModel)
 
@@ -446,13 +456,15 @@ func (ctl *AuthController) SetPassword(c echo.Context) error {
 	if err := c.Validate(&body); err != nil {
 		return err
 	}
-
 	if !ctx.Can("manage_users") {
 		return &bolo.HTTPError{
 			Code:     http.StatusForbidden,
 			Message:  "Forbidden",
 			Internal: errors.New("SetPassword forbidden"),
 		}
+	}
+	if err := validateNewPassword(body.NewPassword); err != nil {
+		return err
 	}
 
 	var record user_models.UserModel
@@ -537,15 +549,11 @@ func (ctl *AuthController) ForgotPassword_Request(c echo.Context) error {
 			},
 		})
 		if err != nil {
-			logrus.WithFields(logrus.Fields{
-				"error": err,
-			}).Error("AuthController.ForgotPasswordChange_Request error on create email")
+			logrus.Error("AuthController.ForgotPasswordChange_Request error on create email")
 		} else {
 			err = email.Send()
 			if err != nil {
-				logrus.WithFields(logrus.Fields{
-					"error": err,
-				}).Error("AuthController.ForgotPasswordChange_Request error on send email")
+				logrus.Error("AuthController.ForgotPasswordChange_Request error on send email")
 			}
 		}
 	}
@@ -556,8 +564,6 @@ func (ctl *AuthController) ForgotPassword_Request(c echo.Context) error {
 // ForgotPassword_RequestWithIdentifier - Step 1 to change password
 func (ctl *AuthController) ForgotPassword_RequestWithIdentifier(c echo.Context) (err error) {
 	ctx := c.(*bolo.RequestContext)
-
-	authPlugin := ctx.App.GetPlugin("auth").(*AuthPlugin)
 
 	isJson := ctx.GetResponseContentType() == "application/json"
 	if !isJson {
@@ -648,9 +654,8 @@ func (ctl *AuthController) ForgotPassword_RequestWithIdentifier(c echo.Context) 
 			})
 
 			logrus.WithFields(logrus.Fields{
-				"resetTokenURL": authToken.GetResetUrl(ctx, body.ResetPrefixName, authPlugin.ResetPrefixNames),
-				"user_id":       u.GetID(),
-			}).Warn("AuthController.ForgotPassword_RequestWithIdentifier E-mail not sent, then the reset token url was logged")
+				"user_id": u.GetID(),
+			}).Warn("AuthController.ForgotPassword_RequestWithIdentifier email not sent")
 		}
 
 		if isJson {
@@ -686,16 +691,12 @@ func SendRequestResetPasswordEmail(ctx *bolo.RequestContext, authToken *user_mod
 		},
 	})
 	if err != nil {
-		logrus.WithFields(logrus.Fields{
-			"error": err,
-		}).Error("AuthController.ForgotPassword_RequestWithIdentifier error on create email")
-		return false, err
+		logrus.Error("AuthController.ForgotPassword_RequestWithIdentifier error on create email")
+		return false, errors.New("could not create password reset email")
 	}
 	err = email.QueueToSend()
 	if err != nil {
-		logrus.WithFields(logrus.Fields{
-			"error": err,
-		}).Error("AuthController.ForgotPassword_RequestWithIdentifier error on QueueToSend email")
+		logrus.Error("AuthController.ForgotPassword_RequestWithIdentifier error on QueueToSend email")
 		return false, nil
 	}
 
@@ -753,7 +754,7 @@ func (ctl *AuthController) ForgotPassword_ResetPage(c echo.Context) error {
 		return &bolo.HTTPError{
 			Code:     http.StatusNotFound,
 			Message:  "auth.forgot-password.token.not-found",
-			Internal: errors.New("auth.forgot-password.token.invelid token=" + token),
+			Internal: errors.New("auth.forgot-password.token.invalid"),
 		}
 	}
 
@@ -799,7 +800,7 @@ func (ctl *AuthController) ForgotPassword_ResetPage(c echo.Context) error {
 type ForgotPassword_Process_RequestBody struct {
 	Token            string      `json:"token" form:"token" validate:"required"`
 	UserID           json.Number `json:"userID" form:"userID" validate:"required"`
-	NewPassword      string      `json:"newPassword" form:"newPassword" validate:"required,min=3"`
+	NewPassword      string      `json:"newPassword" form:"newPassword" validate:"required"`
 	RNewPassword     string      `json:"rNewPassword" form:"rNewPassword" validate:"required,eqfield=NewPassword"`
 	RedirectOnSucess string      `json:"redirectOnSucess" form:"redirectOnSucess"`
 }
@@ -831,6 +832,13 @@ func (ctl *AuthController) ForgotPassword_Process(c echo.Context) error {
 		}
 		return err
 	}
+	if body.RedirectOnSucess != "" && !isSafeLocalRedirect(body.RedirectOnSucess) {
+		return &bolo.HTTPError{
+			Code:     http.StatusBadRequest,
+			Message:  "invalid redirect destination",
+			Internal: errors.New("invalid password reset redirect destination"),
+		}
+	}
 
 	u := user_models.UserModel{}
 	err := user_models.UserFindOne(body.UserID.String(), &u)
@@ -847,8 +855,11 @@ func (ctl *AuthController) ForgotPassword_Process(c echo.Context) error {
 		return &bolo.HTTPError{
 			Code:     http.StatusBadRequest,
 			Message:  "auth.forgot-password.token.invalid",
-			Internal: errors.New("auth.forgot-password.token.invelid token=" + body.Token),
+			Internal: errors.New("auth.forgot-password.token.invalid"),
 		}
+	}
+	if err := validateNewPassword(body.NewPassword); err != nil {
+		return err
 	}
 
 	err = u.SetPassword(body.NewPassword)
@@ -859,6 +870,13 @@ func (ctl *AuthController) ForgotPassword_Process(c echo.Context) error {
 	err = tokenRecord.Delete()
 	if err != nil {
 		return err
+	}
+
+	authPlugin := ctx.App.GetPlugin("auth").(*AuthPlugin)
+	if authPlugin.LoginThrottle != nil {
+		if err := authPlugin.LoginThrottle.OnPasswordReset("user:"+u.GetID(), c); err != nil {
+			return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+		}
 	}
 
 	// Notify the password change:
@@ -885,6 +903,53 @@ func (ctl *AuthController) ForgotPassword_Process(c echo.Context) error {
 	return c.JSON(http.StatusOK, EmptySuccessResponse{
 		Messages: ctx.GetResponseMessages(),
 	})
+}
+
+func validateNewPassword(password string) error {
+	if err := security.ValidateNewPassword(password); err != nil {
+		return &bolo.HTTPError{Code: http.StatusUnprocessableEntity, Message: err.Error(), Internal: err}
+	}
+	return nil
+}
+
+func isSafeLocalRedirect(destination string) bool {
+	if !strings.HasPrefix(destination, "/") || strings.HasPrefix(destination, "//") {
+		return false
+	}
+
+	current := destination
+	for depth := 0; depth < 8; depth++ {
+		for _, character := range current {
+			if character == '\\' || unicode.IsControl(character) {
+				return false
+			}
+		}
+
+		parsed, err := url.Parse(current)
+		if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Opaque != "" || parsed.User != nil {
+			return false
+		}
+		if !strings.HasPrefix(parsed.Path, "/") || strings.HasPrefix(parsed.Path, "//") {
+			return false
+		}
+		for _, part := range []string{parsed.Path, parsed.RawQuery, parsed.Fragment} {
+			for _, character := range part {
+				if character == '\\' || unicode.IsControl(character) {
+					return false
+				}
+			}
+		}
+
+		decoded, err := url.PathUnescape(current)
+		if err != nil {
+			return false
+		}
+		if decoded == current {
+			return true
+		}
+		current = decoded
+	}
+	return false
 }
 
 type NewAuthControllerCFG struct {

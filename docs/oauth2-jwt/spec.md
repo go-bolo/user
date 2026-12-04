@@ -40,15 +40,18 @@ No other endpoint is registered by this package. Related endpoints owned by sibl
 Request body (JSON):
 
 ```json
-{ "grant_type": "password", "email": "user@example.com", "password": "secret" }
+{ "grant_type": "password", "email": "user@example.com", "password": "<provided-at-runtime>" }
 ```
 
 `grant_type` is accepted but never checked by the handler. Bind failures (malformed JSON) return `404` with no content.
+Before password verification, the handler atomically reserves a slot in the shared Redis throttle (canonical account ID + trusted client IP); in-flight checks count toward the threshold. Redis unavailability fails closed with `503`. Configure the writer and trusted proxy IP extractor as described in [authentication](../authentication/spec.md).
 
 | Outcome | Status | Body (`messages` entries) |
 | ------- | ------ | ------------------------- |
-| User/password record not found | 400 | danger: `"Usuário não encontrado ou não possuí senha cadastrada."` |
-| Wrong password | 400 | danger: `"Email ou senha incorretos."` |
+| User/password record not found or wrong password | 400 | generic danger: `"Email ou senha incorretos."` |
+| Account/IP throttle active | 400 | generic danger response with remaining seconds and password-recovery guidance; `retry_after_seconds` JSON field and `Retry-After` header; no token pair |
+| Concurrent checks occupy all attempt slots | 400 | short retry guidance and `Retry-After`; request is not counted as a failed password attempt; no token pair |
+| Throttle Redis unavailable | 503 | temporary authentication unavailability; no token pair |
 | Account inactive (valid credentials) | 403 | warning: `"Conta não ativada. Por favor, verifique seu email para ativar sua conta."` |
 | Account blocked | 403 | danger: `"Conta bloqueada. Entre em contato com o suporte."` |
 | Internal error | 500 (error propagation) | — |

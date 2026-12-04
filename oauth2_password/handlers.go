@@ -4,11 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/go-bolo/bolo"
 	user_models "github.com/go-bolo/user/models"
+	"github.com/go-bolo/user/security"
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -27,9 +30,19 @@ type oauth2PasswordJSONResponse struct {
 
 type oauth2PasswordJSONResponseError struct {
 	bolo.BaseErrorResponse
+	RetryAfterSeconds int64 `json:"retry_after_seconds,omitempty"`
 }
 
 func AuthenticationOauth2PasswordHandler(c echo.Context) error {
+	ctx := c.(*bolo.RequestContext)
+	plugin, ok := ctx.App.GetPlugin("AuthOauth2Password").(*Oauth2PasswordPlugin)
+	if !ok || plugin.LoginThrottle == nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: security.ErrThrottleUnavailable}
+	}
+	return authenticationOauth2PasswordHandler(c, plugin.LoginThrottle)
+}
+
+func authenticationOauth2PasswordHandler(c echo.Context, throttle *security.LoginThrottle) error {
 	var body oauth2PasswordRequestBody
 	ctx := c.(*bolo.RequestContext)
 
@@ -41,30 +54,35 @@ func AuthenticationOauth2PasswordHandler(c echo.Context) error {
 		return err
 	}
 
+	identifier, err := user_models.LoginThrottleIdentifier(body.Email)
+	if err != nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+	}
+	attempt, err := throttle.BeginLogin(identifier, c)
+	if err != nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+	}
+	if !attempt.Allowed {
+		return invalidOAuth2Credentials(c, attempt.RetryAfter, attempt.Locked)
+	}
+
 	valid, err := ValidUsernamePassword(body.Email, body.Password)
 	if err != nil {
-		if err != nil && errors.Is(err, gorm.ErrRecordNotFound) {
-			result := oauth2PasswordJSONResponseError{}
-			result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
-				Status:  "danger",
-				Message: "Usuário não encontrado ou não possuí senha cadastrada.",
-			})
-			return c.JSON(400, &result)
+		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+			return recordOAuth2LoginFailure(c, throttle, identifier, attempt.ReservationID)
 		}
 
 		logrus.WithFields(logrus.Fields{
 			"error": fmt.Sprintf("%+v\n", err),
 		}).Error("Unknow error", err)
+		if cancelErr := throttle.CancelLoginAttempt(identifier, c, attempt.ReservationID); cancelErr != nil {
+			return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: cancelErr}
+		}
 		return err
 	}
 
 	if !valid {
-		result := oauth2PasswordJSONResponseError{}
-		result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
-			Status:  "danger",
-			Message: "Email ou senha incorretos.",
-		})
-		return c.JSON(400, &result)
+		return recordOAuth2LoginFailure(c, throttle, identifier, attempt.ReservationID)
 	}
 
 	// create oauth2Tokens
@@ -73,12 +91,18 @@ func AuthenticationOauth2PasswordHandler(c echo.Context) error {
 
 	err = user_models.UserFindOneByUsername(body.Email, &userRecord)
 	if err != nil {
+		if cancelErr := throttle.CancelLoginAttempt(identifier, c, attempt.ReservationID); cancelErr != nil {
+			return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: cancelErr}
+		}
 		return err
 	}
 
 	// Mesma semântica do handler do mm (consumidor da rota): inativo/bloqueado
 	// não recebe par de tokens, mesmo com senha válida.
 	if !userRecord.Active {
+		if err := throttle.CancelLoginAttempt(identifier, c, attempt.ReservationID); err != nil {
+			return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+		}
 		result := oauth2PasswordJSONResponseError{}
 		result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
 			Status:  "warning",
@@ -88,6 +112,9 @@ func AuthenticationOauth2PasswordHandler(c echo.Context) error {
 	}
 
 	if userRecord.Blocked {
+		if err := throttle.CancelLoginAttempt(identifier, c, attempt.ReservationID); err != nil {
+			return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+		}
 		result := oauth2PasswordJSONResponseError{}
 		result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
 			Status:  "danger",
@@ -98,7 +125,13 @@ func AuthenticationOauth2PasswordHandler(c echo.Context) error {
 
 	data, err := Oauth2GenerateAndSaveToken(ctx, &userRecord)
 	if err != nil {
+		if cancelErr := throttle.CancelLoginAttempt(identifier, c, attempt.ReservationID); cancelErr != nil {
+			return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: cancelErr}
+		}
 		return err
+	}
+	if err := throttle.CompleteLoginSuccess(identifier, c, attempt.ReservationID); err != nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
 	}
 
 	resp := oauth2PasswordJSONResponse{
@@ -109,4 +142,34 @@ func AuthenticationOauth2PasswordHandler(c echo.Context) error {
 	}
 
 	return c.JSON(200, &resp)
+}
+
+func recordOAuth2LoginFailure(c echo.Context, throttle *security.LoginThrottle, identifier, reservationID string) error {
+	if err := throttle.RecordLoginFailure(identifier, c, reservationID); err != nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+	}
+	remaining, err := throttle.WaitTimeRemaining(identifier, c)
+	if err != nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+	}
+	return invalidOAuth2Credentials(c, remaining, remaining > 0)
+}
+
+func invalidOAuth2Credentials(c echo.Context, remaining time.Duration, locked bool) error {
+	result := oauth2PasswordJSONResponseError{}
+	message := "Email ou senha incorretos."
+	if remaining > 0 {
+		result.RetryAfterSeconds = int64((remaining + time.Second - 1) / time.Second)
+		c.Response().Header().Set("Retry-After", fmt.Sprint(result.RetryAfterSeconds))
+		if locked {
+			message = fmt.Sprintf("Email ou senha incorretos. Aguarde %d segundos para tentar novamente ou redefina sua senha.", result.RetryAfterSeconds)
+		} else {
+			message = fmt.Sprintf("Uma tentativa de login está sendo verificada. Tente novamente em %d segundo(s).", result.RetryAfterSeconds)
+		}
+	}
+	result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
+		Status:  "danger",
+		Message: message,
+	})
+	return c.JSON(http.StatusBadRequest, &result)
 }

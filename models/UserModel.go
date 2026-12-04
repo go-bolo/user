@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-bolo/bolo"
@@ -327,6 +328,23 @@ func UserFindOneByUsername(username string, record *UserModel) error {
 				Or(db.Where("email = ?", username)),
 		).
 		First(record).Error
+}
+
+// LoginThrottleIdentifier returns the stable account key shared by username
+// and email aliases. Unknown identifiers retain a normalized, non-enumerating key.
+func LoginThrottleIdentifier(identifier string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(identifier))
+	var record UserModel
+	err := bolo.GetDefaultDatabaseConnection().
+		Where("username = ? OR email = ?", identifier, identifier).
+		First(&record).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "identifier:" + normalized, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return "user:" + record.GetID(), nil
 }
 
 func LoadAllUsers(userList *[]UserModel) error {
