@@ -117,9 +117,8 @@ Behavior:
 
 ### Login throttle state — Redis (package `user/security`)
 
-- `LoginThrottleStatus{Key, Count int, WaitTime int64}` serialized as JSON; `WaitTime` is a Unix timestamp.
-- Key: `<RealIP>_<userID>`.
-- Written with a TTL of `ResetTime` (10 minutes); thresholds: `MaxErrors = 3`, lockout `WaitTime = 10 minutes`.
+- Redis hash buckets store an atomic `count` and `blocked_until` timestamp; identifiers are normalized and SHA-256 hashed in keys.
+- Each failed attempt increments both an account bucket and a direct/trusted client-IP bucket. Default `MaxErrors = 3`, `ResetTime = 10 minutes`, and `WaitTime = 10 minutes`; these are package-level tunables.
 
 ### Flash message
 
@@ -203,12 +202,12 @@ Two independent endpoints:
 
 ### Throttling (`security/loginThrottle.go`)
 
-- `NewLoginThrottle(app)` builds writer/reader Redis clients from `SITE_OAUTH2_DB` (default `1`) and `AUTH_THROTTLE_REDIS_ADDR_WRITER` / `AUTH_THROTTLE_REDIS_ADDR_READER` (default `127.0.0.1:6379`).
-- Registry key: `BuildKey(ip, userID) = ip + "_" + userID`, value = `LoginThrottleStatus` JSON with a 10-minute TTL (`ResetTime`) on every write.
-- `CanLogin` — allowed when no registry exists or `now > WaitTime`; denied otherwise (and a denied check increments `Count` via `OnError`, re-arming lockout at `Count >= MaxErrors`).
-- `OnLoginFail` — creates the registry on first failure with `Count = 0` (no increment on the very first record); subsequent failures increment and, at `Count >= 3`, set `WaitTime = now + 10 min` (lockout).
-- `OnLoginSuccess` — resets `Count` and `WaitTime` when a registry exists.
-- **Not wired into any handler in this module** — it is offered as a library (interface `LoginThrottleInterface`) and is exercised only by `security/loginThrottle_test.go` using `redismock` (tests confirm the "locked by count" denial and the fail/record flow).
+- `NewLoginThrottle(app)` creates one Redis client per owning auth plugin (not per attempt), using `AUTH_THROTTLE_REDIS_ADDR_WRITER` or `SITE_OAUTH2_ADDR_WRITER`, `SITE_OAUTH2_DB` and `SITE_OAUTH2_PASSWORD`; the writer is used for checks and updates to avoid stale replica reads.
+- Each failed attempt atomically increments `login-throttle:account:<digest>` and `login-throttle:ip:<digest>` using Redis Lua; the first failure counts as 1, reaching `MaxErrors` blocks subsequent checks, and both buckets expire after at least `max(ResetTime, WaitTime)`.
+- `CanLogin` is read-only. On success, only the account bucket is deleted; IP history remains through the TTL to prevent password spraying across accounts.
+- Both `POST /login` and `POST /auth/grant-password/authenticate` check before password verification and count wrong passwords, unknown accounts and missing password records. Those credential failures share a generic response; Redis errors fail closed with HTTP 503.
+- IP extraction uses the host-configured Echo `IPExtractor` when present; otherwise it uses `RemoteAddr` directly and ignores arbitrary forwarding headers. Hosts behind proxies must configure a trusted extractor.
+- Plugin-owned clients are closed on the `close` lifecycle event. Concurrency, TTL expiry and storage failures are covered with miniredis without wall-clock sleeps.
 
 ### reCAPTCHA (`security/recaptcha.go`)
 
@@ -233,8 +232,8 @@ Environment/configuration variables read by this feature (via `bolo` configurati
 | `SITE_SESSION_MAX_AGE` | `604800` (7 days) | `GetSessionOptions` | Session cookie MaxAge (seconds). |
 | `SITE_SESSION_HTTP_ONLY` | ignored (`HttpOnly=true`) | `GetSessionOptions` | Deprecated/ignored; the session cookie is always HttpOnly. |
 | `SITE_OAUTH2_DB` | `1` | `NewLoginThrottle` | Redis DB index for login-throttle counters. |
-| `AUTH_THROTTLE_REDIS_ADDR_WRITER` | `127.0.0.1:6379` | `NewLoginThrottle` | Redis address for throttle writes. |
-| `AUTH_THROTTLE_REDIS_ADDR_READER` | `127.0.0.1:6379` | `NewLoginThrottle` | Redis address for throttle reads. |
+| `AUTH_THROTTLE_REDIS_ADDR_WRITER` | `SITE_OAUTH2_ADDR_WRITER` (then `127.0.0.1:6379`) | `NewLoginThrottle` | Redis primary for atomic login throttle checks and updates. |
+| `AUTH_THROTTLE_REDIS_ADDR_READER` | ignored | `NewLoginThrottle` | Legacy setting; throttle reads use the writer to avoid stale checks. |
 
 Additional code-driven behavior (not configurable by env): session cookie `HttpOnly = true` and `SameSite = Lax`; `Secure = true` when `GO_ENV == "production"` and false otherwise; cookie name is fixed (`session`); session value key is fixed (`uid`).
 

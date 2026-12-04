@@ -852,3 +852,113 @@ func TestSessionCookieRemainsUsableOverDevelopmentHTTP(t *testing.T) {
 	assert.Equal(t, http.SameSiteLaxMode, sessionCookie.SameSite)
 	assert.Equal(t, "/", sessionCookie.Path)
 }
+
+func TestLoginEndpointsThrottleFailuresAndResetOnSuccess(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+	app := NewApp(t)
+	for name, source := range map[string]string{
+		"site/auth/login":      "login page",
+		"site/layouts/default": "{{.Ctx.Content}}",
+		"site/html":            "{{.Ctx.Content}}",
+	} {
+		_, err := app.GetTemplates().New(name).Parse(source)
+		assert.NoError(t, err)
+	}
+	u := &user_models.UserModel{
+		Username: gofakeit.UUID(), Email: gofakeit.UUID() + "@example.com", DisplayName: "Throttle Test", Active: true,
+	}
+	assert.NoError(t, u.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer u.Delete()
+	assert.NoError(t, u.SetPassword("throttle-valid-password"))
+	noPasswordUser := &user_models.UserModel{
+		Username: gofakeit.UUID(), Email: gofakeit.UUID() + "@example.com", DisplayName: "No Password Test", Active: true,
+	}
+	assert.NoError(t, noPasswordUser.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer noPasswordUser.Delete()
+	sessionUser := &user_models.UserModel{
+		Username: gofakeit.UUID(), Email: gofakeit.UUID() + "@example.com", DisplayName: "Session Throttle Test", Active: true,
+	}
+	assert.NoError(t, sessionUser.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer sessionUser.Delete()
+	assert.NoError(t, sessionUser.SetPassword("session-throttle-password"))
+
+	doOAuthLogin := func(identifier, password, remoteIP string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]string{"grant_type": "password", "email": identifier, "password": password})
+		assert.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/auth/grant-password/authenticate", bytes.NewReader(body))
+		req.RemoteAddr = remoteIP + ":1234"
+		req.Header.Set(echo.HeaderContentType, "application/json")
+		rec := httptest.NewRecorder()
+		app.GetRouter().ServeHTTP(rec, req)
+		return rec
+	}
+
+	unknown := doOAuthLogin("missing@example.com", "wrong", "192.0.2.40")
+	wrong := doOAuthLogin(u.Email, "wrong", "192.0.2.41")
+	assert.Equal(t, http.StatusBadRequest, unknown.Code)
+	assert.Equal(t, http.StatusBadRequest, wrong.Code)
+	assert.JSONEq(t, unknown.Body.String(), wrong.Body.String(), "unknown and wrong credentials must be indistinguishable")
+	missingPassword := doOAuthLogin(noPasswordUser.Email, "unused", "192.0.2.47")
+	assert.Equal(t, http.StatusBadRequest, missingPassword.Code)
+	assert.JSONEq(t, unknown.Body.String(), missingPassword.Body.String(), "accounts without password records must be indistinguishable")
+
+	doSessionLogin := func(identifier, password, remoteIP string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]string{"email": identifier, "password": password})
+		assert.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+		req.RemoteAddr = remoteIP + ":1234"
+		req.Header.Set(echo.HeaderContentType, "application/json")
+		rec := httptest.NewRecorder()
+		app.GetRouter().ServeHTTP(rec, req)
+		return rec
+	}
+	unknownSession := doSessionLogin("missing-session@example.com", "wrong", "192.0.2.48")
+	wrongSession := doSessionLogin(sessionUser.Email, "wrong", "192.0.2.49")
+	assert.Equal(t, http.StatusOK, unknownSession.Code)
+	assert.Equal(t, http.StatusOK, wrongSession.Code)
+	assert.Equal(t, unknownSession.Body.String(), wrongSession.Body.String(), "session login must not reveal account existence")
+	for i := 0; i < 3; i++ {
+		assert.Equal(t, http.StatusOK, doSessionLogin(sessionUser.Email, "wrong", "192.0.2.46").Code)
+	}
+	assert.Equal(t, http.StatusOK, doSessionLogin(sessionUser.Email, "session-throttle-password", "192.0.2.46").Code)
+
+	// A real success clears account failures, so a fresh IP starts below threshold.
+	assert.Equal(t, http.StatusBadRequest, doOAuthLogin(u.Email, "wrong", "192.0.2.43").Code)
+	assert.Equal(t, http.StatusOK, doOAuthLogin(u.Email, "throttle-valid-password", "192.0.2.44").Code)
+	assert.Equal(t, http.StatusBadRequest, doOAuthLogin(u.Email, "wrong", "192.0.2.45").Code)
+	assert.Equal(t, http.StatusOK, doOAuthLogin(u.Email, "throttle-valid-password", "192.0.2.45").Code)
+
+	for i := 0; i < 3; i++ {
+		assert.Equal(t, http.StatusBadRequest, doOAuthLogin(strings.ToUpper(u.Email), "wrong", "192.0.2.42").Code)
+	}
+	blocked := doOAuthLogin(u.Email, "throttle-valid-password", "192.0.2.42")
+	assert.Equal(t, http.StatusBadRequest, blocked.Code)
+	assert.Contains(t, blocked.Body.String(), "Email ou senha incorretos.")
+}
+
+func TestLoginEndpointsFailClosedWhenThrottleRedisIsUnavailable(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+	app := NewApp(t)
+	failedRedis := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+	defer failedRedis.Close()
+	app.GetPlugin("auth").(*user.AuthPlugin).LoginThrottle.DBWriter = failedRedis
+	app.GetPlugin("AuthOauth2Password").(*auth_oauth2_password.Oauth2PasswordPlugin).LoginThrottle.DBWriter = failedRedis
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"email":"nobody@example.com","password":"wrong"}`))
+	loginReq.Header.Set(echo.HeaderContentType, "application/json")
+	loginRec := httptest.NewRecorder()
+	app.GetRouter().ServeHTTP(loginRec, loginReq)
+	assert.Equal(t, http.StatusServiceUnavailable, loginRec.Code)
+
+	oauthReq := httptest.NewRequest(http.MethodPost, "/auth/grant-password/authenticate", strings.NewReader(`{"grant_type":"password","email":"nobody@example.com","password":"wrong"}`))
+	oauthReq.Header.Set(echo.HeaderContentType, "application/json")
+	oauthRec := httptest.NewRecorder()
+	app.GetRouter().ServeHTTP(oauthRec, oauthReq)
+	assert.Equal(t, http.StatusServiceUnavailable, oauthRec.Code)
+}

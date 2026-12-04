@@ -7,8 +7,10 @@ import (
 
 	"github.com/go-bolo/bolo"
 	user_models "github.com/go-bolo/user/models"
+	"github.com/go-bolo/user/security"
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -30,6 +32,15 @@ type oauth2PasswordJSONResponseError struct {
 }
 
 func AuthenticationOauth2PasswordHandler(c echo.Context) error {
+	ctx := c.(*bolo.RequestContext)
+	plugin, ok := ctx.App.GetPlugin("AuthOauth2Password").(*Oauth2PasswordPlugin)
+	if !ok || plugin.LoginThrottle == nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: security.ErrThrottleUnavailable}
+	}
+	return authenticationOauth2PasswordHandler(c, plugin.LoginThrottle)
+}
+
+func authenticationOauth2PasswordHandler(c echo.Context, throttle *security.LoginThrottle) error {
 	var body oauth2PasswordRequestBody
 	ctx := c.(*bolo.RequestContext)
 
@@ -41,15 +52,19 @@ func AuthenticationOauth2PasswordHandler(c echo.Context) error {
 		return err
 	}
 
+	identifier := security.NormalizeLoginIdentifier(body.Email)
+	allowed, err := throttle.CanLogin(identifier, c)
+	if err != nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+	}
+	if !allowed {
+		return invalidOAuth2Credentials(c)
+	}
+
 	valid, err := ValidUsernamePassword(body.Email, body.Password)
 	if err != nil {
-		if err != nil && errors.Is(err, gorm.ErrRecordNotFound) {
-			result := oauth2PasswordJSONResponseError{}
-			result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
-				Status:  "danger",
-				Message: "Usuário não encontrado ou não possuí senha cadastrada.",
-			})
-			return c.JSON(400, &result)
+		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+			return recordOAuth2LoginFailure(c, throttle, identifier)
 		}
 
 		logrus.WithFields(logrus.Fields{
@@ -59,12 +74,7 @@ func AuthenticationOauth2PasswordHandler(c echo.Context) error {
 	}
 
 	if !valid {
-		result := oauth2PasswordJSONResponseError{}
-		result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
-			Status:  "danger",
-			Message: "Email ou senha incorretos.",
-		})
-		return c.JSON(400, &result)
+		return recordOAuth2LoginFailure(c, throttle, identifier)
 	}
 
 	// create oauth2Tokens
@@ -100,6 +110,9 @@ func AuthenticationOauth2PasswordHandler(c echo.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := throttle.OnLoginSuccess(identifier, c); err != nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+	}
 
 	resp := oauth2PasswordJSONResponse{
 		AccessToken:  &data.AccessToken,
@@ -109,4 +122,20 @@ func AuthenticationOauth2PasswordHandler(c echo.Context) error {
 	}
 
 	return c.JSON(200, &resp)
+}
+
+func recordOAuth2LoginFailure(c echo.Context, throttle *security.LoginThrottle, identifier string) error {
+	if err := throttle.OnLoginFail(identifier, c); err != nil {
+		return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+	}
+	return invalidOAuth2Credentials(c)
+}
+
+func invalidOAuth2Credentials(c echo.Context) error {
+	result := oauth2PasswordJSONResponseError{}
+	result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
+		Status:  "danger",
+		Message: "Email ou senha incorretos.",
+	})
+	return c.JSON(http.StatusBadRequest, &result)
 }

@@ -6,6 +6,7 @@ import (
 	"log"
 
 	"github.com/go-bolo/bolo"
+	"github.com/go-bolo/user/security"
 	"github.com/go-playground/validator/v10"
 	"github.com/gookit/event"
 	"github.com/gorilla/sessions"
@@ -29,6 +30,7 @@ type AuthPlugin struct {
 
 	SessionStore  sessions.Store // TODO! add more session store options as plugins
 	SessionResave bool
+	LoginThrottle *security.LoginThrottle
 }
 
 func (p *AuthPlugin) GetName() string {
@@ -41,6 +43,8 @@ func (p *AuthPlugin) Init(app bolo.App) error {
 	p.AuthController = NewAuthController(&NewAuthControllerCFG{App: app})
 	p.SessionController = NewSessionController(&NewSessionControllerCFG{App: app})
 	p.FacebookAuthController = NewFacebookAuthController(&NewFacebookAuthControllerCFG{App: app})
+	p.LoginThrottle = security.NewLoginThrottle(app)
+	p.SessionController.LoginThrottle = p.LoginThrottle
 
 	app.GetEvents().On("install", event.ListenerFunc(func(e event.Event) error {
 		InstallAuth(app)
@@ -186,6 +190,11 @@ func (p *AuthPlugin) Bootstrap(app bolo.App) error {
 }
 
 func (p *AuthPlugin) OnClose(app bolo.App) error {
+	if p.LoginThrottle != nil {
+		if err := p.LoginThrottle.Close(); err != nil {
+			return err
+		}
+	}
 	switch p.SessionStore.(type) {
 	case *redistore.RediStore:
 		return p.SessionStore.(*redistore.RediStore).Close()
