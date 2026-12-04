@@ -32,8 +32,10 @@
 
 **Código:** `helpers/session_helpers.go`, `session.go`, `auth_session.go`; testes de helper e HTTP em `SecurityFindings_test.go`.
 
-- [ ] Definir `HttpOnly=true` por padrão e impedir desligá-lo em produção; configurar `SameSite=Lax` e `Secure=true` em produção no objeto de opções usado por **todos** os salvamentos. Inspecionar a store `redisstore/v9` e a detecção real de ambiente antes de fixar flags; manter desenvolvimento HTTP local funcional. Revisar `SITE_SESSION_PATH` para não alargar o escopo além do necessário. Atenção: `auth_session.go` define `Secure` antes, mas substitui `sess.Options` no re-save em GET.
-- [ ] Converter o teste de `GetSessionOptions` para exigir `HttpOnly` seguro; testar `Set-Cookie` no login e no re-save, inclusive em produção com `SITE_SESSION_HTTP_ONLY=false`: flags `HttpOnly`, `Secure`, `SameSite` e `Path` esperadas. Confirmar que logout/expiração não reintroduz cookie menos protegido. Se integrações cross-site exigirem `SameSite=None`, exigir decisão explícita do host e `Secure` obrigatório.
+- [x] Definir `HttpOnly=true` não sobrescrevível, `SameSite=Lax` e `Secure=true` em produção no objeto central aplicado por todos os salvamentos. A detecção segue `GO_ENV`, usada também pelo `bolo.RequestContext.ENV`. A store `redisstore/v9` é compatível com `gorilla/sessions` e serializa esses atributos nas respostas. `/` permanece o path padrão porque os fluxos usam `/login`, `/logout`, `/auth/*` e `/api/v2/auth/*`; `SITE_SESSION_PATH` continua disponível sem ampliar o padrão.
+- [x] Testar login, GET autenticado com re-save, logout e cookie obsoleto expirado em produção com `SITE_SESSION_HTTP_ONLY=false`; todos emitiram `HttpOnly`, `Secure`, `SameSite=Lax` e `Path=/`, incluindo expiração. Testar login em desenvolvimento HTTP: `HttpOnly` e `SameSite=Lax` permanecem e `Secure` fica desativado para manter HTTP local funcional. O teste original `GetSessionOptions` citado em `SecurityFindings_test.go` não existe nesta árvore; cobertura equivalente adicionada em `AuthController_test.go`.
+- **Validação SEC-02:** `go test . -run '^TestSessionCookie(SecurityAcrossLifecycle|RemainsUsableOverDevelopmentHTTP)$' -count=1` — passou. `go test ./...` — passou em todos os pacotes.
+- **Ressalva SEC-02:** clientes consumidores que dependam de cookie cross-site com `SameSite=None` precisam de decisão explícita do host e teste de integração; não foi observada nem presumida essa necessidade nesta biblioteca.
 
 ## 4. SEC-03 — limitar tentativas em ambos os logins (alta)
 

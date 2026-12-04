@@ -78,6 +78,7 @@ func DeleteUserSession(c echo.Context) error {
 		}
 	}
 
+	sess.Options = user_helpers.GetSessionOptions(c.(*bolo.RequestContext).App)
 	sess.Values["uid"] = 0
 	sess.Options.MaxAge = -1
 	err = sess.Save(c.Request(), c.Response())

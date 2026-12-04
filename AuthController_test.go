@@ -15,6 +15,7 @@ import (
 	approvals "github.com/approvals/go-approval-tests"
 	"github.com/go-bolo/bolo"
 	"github.com/go-bolo/user"
+	user_helpers "github.com/go-bolo/user/helpers"
 	user_models "github.com/go-bolo/user/models"
 	auth_oauth2_password "github.com/go-bolo/user/oauth2_password"
 	"github.com/labstack/echo/v4"
@@ -730,4 +731,124 @@ func TestForgotPasswordValidTokenResetsPassword(t *testing.T) {
 	validPassword, err := updated.ValidPassword("new-reset-password")
 	assert.NoError(t, err)
 	assert.True(t, validPassword)
+}
+
+func TestSessionCookieSecurityAcrossLifecycle(t *testing.T) {
+	t.Setenv("GO_ENV", "production")
+	t.Setenv("SITE_SESSION_HTTP_ONLY", "false")
+	t.Setenv("SITE_SESSION_PATH", "/")
+	t.Setenv("SITE_SESSION_RESAVE", "true")
+
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+
+	app := NewApp(t)
+	u := &user_models.UserModel{
+		Username: "sec02-session-user", Email: "sec02-session-user@example.com", DisplayName: "Test", Active: true,
+	}
+	assert.NoError(t, u.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer u.Delete()
+	assert.NoError(t, u.SetPassword("session-test-password"))
+
+	options := user_helpers.GetSessionOptions(app)
+	assert.True(t, options.HttpOnly)
+	assert.True(t, options.Secure)
+	assert.Equal(t, http.SameSiteLaxMode, options.SameSite)
+	assert.Equal(t, "/", options.Path)
+
+	assertCookie := func(t *testing.T, rec *httptest.ResponseRecorder, expired bool) *http.Cookie {
+		t.Helper()
+		var cookie *http.Cookie
+		for _, candidate := range rec.Result().Cookies() {
+			if candidate.Name == "session" {
+				cookie = candidate
+				break
+			}
+		}
+		if assert.NotNil(t, cookie) {
+			assert.True(t, cookie.HttpOnly)
+			assert.True(t, cookie.Secure)
+			assert.Equal(t, http.SameSiteLaxMode, cookie.SameSite)
+			assert.Equal(t, "/", cookie.Path)
+			if expired {
+				assert.Less(t, cookie.MaxAge, 0)
+			}
+		}
+		return cookie
+	}
+
+	loginBody, err := json.Marshal(map[string]string{"email": u.Email, "password": "session-test-password"})
+	assert.NoError(t, err)
+	loginReq := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(loginBody))
+	loginReq.Header.Set(echo.HeaderContentType, "application/json")
+	loginRec := httptest.NewRecorder()
+	app.GetRouter().ServeHTTP(loginRec, loginReq)
+	assert.Equal(t, http.StatusFound, loginRec.Code)
+	loginCookie := assertCookie(t, loginRec, false)
+	if loginCookie == nil {
+		t.Fatal("login did not set session cookie")
+	}
+
+	resaveReq := httptest.NewRequest(http.MethodGet, "/auth/current", nil)
+	resaveReq.AddCookie(loginCookie)
+	resaveRec := httptest.NewRecorder()
+	app.GetRouter().ServeHTTP(resaveRec, resaveReq)
+	assert.Equal(t, http.StatusOK, resaveRec.Code)
+	resavedCookie := assertCookie(t, resaveRec, false)
+	if resavedCookie == nil {
+		t.Fatal("session re-save did not set cookie")
+	}
+
+	logoutReq := httptest.NewRequest(http.MethodPost, "/logout", nil)
+	logoutReq.AddCookie(resavedCookie)
+	logoutRec := httptest.NewRecorder()
+	app.GetRouter().ServeHTTP(logoutRec, logoutReq)
+	assertCookie(t, logoutRec, true)
+
+	staleReq := httptest.NewRequest(http.MethodGet, "/auth/current", nil)
+	staleReq.AddCookie(&http.Cookie{Name: "session", Value: "stale-session-id"})
+	staleRec := httptest.NewRecorder()
+	app.GetRouter().ServeHTTP(staleRec, staleReq)
+	assertCookie(t, staleRec, true)
+}
+
+func TestSessionCookieRemainsUsableOverDevelopmentHTTP(t *testing.T) {
+	t.Setenv("GO_ENV", "development")
+	t.Setenv("SITE_SESSION_HTTP_ONLY", "false")
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+	app := NewApp(t)
+	options := user_helpers.GetSessionOptions(app)
+	assert.True(t, options.HttpOnly)
+	assert.False(t, options.Secure)
+	assert.Equal(t, http.SameSiteLaxMode, options.SameSite)
+	u := &user_models.UserModel{
+		Username: "sec02-development-user", Email: "sec02-development-user@example.com", DisplayName: "Test", Active: true,
+	}
+	assert.NoError(t, u.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer u.Delete()
+	assert.NoError(t, u.SetPassword("session-test-password"))
+	body, err := json.Marshal(map[string]string{"email": u.Email, "password": "session-test-password"})
+	assert.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, "application/json")
+	rec := httptest.NewRecorder()
+	app.GetRouter().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusFound, rec.Code)
+	var sessionCookie *http.Cookie
+	for _, cookie := range rec.Result().Cookies() {
+		if cookie.Name == "session" {
+			sessionCookie = cookie
+			break
+		}
+	}
+	assert.NotNil(t, sessionCookie)
+	assert.True(t, sessionCookie.HttpOnly)
+	assert.False(t, sessionCookie.Secure)
+	assert.Equal(t, http.SameSiteLaxMode, sessionCookie.SameSite)
+	assert.Equal(t, "/", sessionCookie.Path)
 }

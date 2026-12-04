@@ -58,16 +58,21 @@ func sessionAuthenticationHandler(c echo.Context) error {
 		}
 	}
 
-	if ctx.ENV == "production" {
-		sess.Options.Secure = true
-	}
+	sess.Options = user_helpers.GetSessionOptions(ctx.App)
 
 	if sess.Values["uid"] == nil {
 		seesC, _ := c.Cookie("session")
 		if seesC != nil && seesC.Value != "" {
-			// the session cookie still exists then delete it:
-			seesC.Expires = time.Now().AddDate(0, -1, 0)
-			c.SetCookie(seesC)
+			c.SetCookie(&http.Cookie{
+				Name:     "session",
+				Value:    "",
+				Path:     sess.Options.Path,
+				MaxAge:   -1,
+				Expires:  time.Now().AddDate(0, -1, 0),
+				HttpOnly: sess.Options.HttpOnly,
+				Secure:   sess.Options.Secure,
+				SameSite: sess.Options.SameSite,
+			})
 		}
 		return nil // not authenticated with sessions
 	}
@@ -98,8 +103,6 @@ func sessionAuthenticationHandler(c echo.Context) error {
 	}
 
 	if authPlugin.SessionResave && c.Request().Method == http.MethodGet {
-
-		sess.Options = user_helpers.GetSessionOptions(ctx.App)
 
 		err = sess.Save(c.Request(), c.Response())
 		if err != nil {

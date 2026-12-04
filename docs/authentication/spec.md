@@ -113,7 +113,7 @@ Behavior:
 
 - Cookie name: `session` (gorilla/echo-contrib session), stored in Redis via `redisstore/v9`.
 - Value key: `uid` (string user ID). Helper `SessionData{UserID string}` marshals the same shape as JSON.
-- Cookie options from `user_helpers.GetSessionOptions`: `Path` = `SITE_SESSION_PATH` (default `/`), `MaxAge` = `SITE_SESSION_MAX_AGE` (default `604800` = 7 days), `HttpOnly` = `SITE_SESSION_HTTP_ONLY` (default `false`); `Secure` forced `true` when `ENV == "production"`.
+- Cookie options from `user_helpers.GetSessionOptions`: `Path` = `SITE_SESSION_PATH` (default `/`), `MaxAge` = `SITE_SESSION_MAX_AGE` (default `604800` = 7 days), `HttpOnly = true` regardless of `SITE_SESSION_HTTP_ONLY`, `SameSite = Lax`, and `Secure = true` when `GO_ENV == "production"`. These options are applied on login, session re-save and session deletion/expiry; local development remains usable over HTTP.
 
 ### Login throttle state — Redis (package `user/security`)
 
@@ -169,7 +169,7 @@ Two independent endpoints:
 ### Session middleware details
 
 - Skips `/health*` and `/public*` prefixes.
-- `production` env forces `Secure` on the session cookie.
+- `GO_ENV=production` forces `Secure` on the session cookie; the options helper ensures login and every save path use it.
 - When the session has no `uid` but the `session` cookie still exists, the cookie is expired (set to one year in the past) to clean up stale cookies.
 - When `SITE_SESSION_RESAVE` is true (default) and the method is `GET`, the session is re-saved with fresh options, refreshing the sliding window (MaxAge) on activity.
 
@@ -231,12 +231,12 @@ Environment/configuration variables read by this feature (via `bolo` configurati
 | `SITE_SESSION_RESAVE` | `true` | `AuthPlugin.bindMiddlewares` / `sessionAuthenticationHandler` | Re-save the session on GET requests (sliding expiration). |
 | `SITE_SESSION_PATH` | `/` | `GetSessionOptions` | Session cookie path. |
 | `SITE_SESSION_MAX_AGE` | `604800` (7 days) | `GetSessionOptions` | Session cookie MaxAge (seconds). |
-| `SITE_SESSION_HTTP_ONLY` | `false` | `GetSessionOptions` | Session cookie HttpOnly flag. |
+| `SITE_SESSION_HTTP_ONLY` | ignored (`HttpOnly=true`) | `GetSessionOptions` | Deprecated/ignored; the session cookie is always HttpOnly. |
 | `SITE_OAUTH2_DB` | `1` | `NewLoginThrottle` | Redis DB index for login-throttle counters. |
 | `AUTH_THROTTLE_REDIS_ADDR_WRITER` | `127.0.0.1:6379` | `NewLoginThrottle` | Redis address for throttle writes. |
 | `AUTH_THROTTLE_REDIS_ADDR_READER` | `127.0.0.1:6379` | `NewLoginThrottle` | Redis address for throttle reads. |
 
-Additional code-driven behavior (not configurable by env): session cookie `Secure = true` when `ENV == "production"`; cookie name is fixed (`session`); session value key is fixed (`uid`).
+Additional code-driven behavior (not configurable by env): session cookie `HttpOnly = true` and `SameSite = Lax`; `Secure = true` when `GO_ENV == "production"` and false otherwise; cookie name is fixed (`session`); session value key is fixed (`uid`).
 
 `handlers.go` (`UserSettingsHandler`, served at `GET /user-settings` by the user plugin) also reads `SITE_NAME`, `DEFAULT_LOCALE`, `PAGER_LIMIT` and `PAGER_LIMIT_MAX`; those belong to the users feature (see [../user-management/guide.md](../user-management/guide.md)) and are listed here only for completeness of the owned file.
 

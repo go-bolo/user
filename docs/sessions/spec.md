@@ -108,7 +108,7 @@ Global error-to-flash mapping (`AuthPlugin.OnHTTPError`, `http-error` event): ev
 **Request authentication via session** (owned by the `authentication` feature — summary here for context, details in `../authentication/guide.md`)
 
 1. `sessionAuthenticationMiddleware` skips `/health*` and `/public*` paths and calls `HandleRequestSessionAuthentication`.
-2. `sessionAuthenticationHandler` gets the `session`, forces `sess.Options.Secure = true` when `ctx.ENV == "production"`, reads `uid` as string, loads the user with `UserFindOne`, and sets `ctx.AuthenticatedUser`, `ctx.Session.UserID` and `ctx.IsAuthenticated`.
+2. `sessionAuthenticationHandler` gets the `session`, applies centralized cookie options (`HttpOnly`, `SameSite=Lax`, and `Secure` when `GO_ENV=production`), reads `uid` as string, loads the user with `UserFindOne`, and sets `ctx.AuthenticatedUser`, `ctx.Session.UserID` and `ctx.IsAuthenticated`.
 3. If `uid` is absent but a `session` cookie is still present, the cookie is expired client-side (`Expires` set in the past).
 4. If `AuthPlugin.SessionResave` is enabled and the request is `GET`, session options are refreshed via `GetSessionOptions` and the session is re-saved (sliding expiry).
 
@@ -138,9 +138,9 @@ All values are read from the app configuration (environment). Redis connection s
 | `SITE_SESSION_RESAVE`      | bool   | `true`             | When true, re-save the session on authenticated `GET` requests (sliding expiry).               |
 | `SITE_SESSION_PATH`        | string | `/`                | Session cookie `Path`.                                                                        |
 | `SITE_SESSION_MAX_AGE`     | int    | `604800` (7 days)  | Session cookie `MaxAge` (seconds).                                                            |
-| `SITE_SESSION_HTTP_ONLY`   | bool   | `false`            | Session cookie `HttpOnly` flag.                                                               |
+| `SITE_SESSION_HTTP_ONLY`   | ignored | `true`             | Deprecated/ignored; session cookies are always `HttpOnly`.                                    |
 
-Additional cookie behavior from code: `Secure` is forced to `true` in production by `sessionAuthenticationHandler` (see `../authentication/guide.md`); the cookie name is `session`.
+Additional cookie behavior from code: `SameSite=Lax`; `Secure` is `true` when `GO_ENV=production` and false otherwise. `HttpOnly` is always true, including when `SITE_SESSION_HTTP_ONLY=false`; the cookie name is `session`.
 
 Testing configuration: `setup_test.go` starts a `miniredis` server for the TestMain process (used by the OAuth2 storage via `SITE_OAUTH2_ADDR_WRITER`/`SITE_OAUTH2_ADDR_READER`) and the session-specific tests replace `user.SessionDBWriter`/`user.SessionDBReader` with miniredis-backed clients before app bootstrap; `redismock` is referenced but currently commented out.
 
