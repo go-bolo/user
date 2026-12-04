@@ -459,6 +459,21 @@ type UserRolesResponse struct {
 
 func (ctl *Controller) GetUserRolesAndPermissions(c echo.Context) error {
 	ctx := c.(*bolo.RequestContext)
+	if !ctx.IsAuthenticated {
+		return &bolo.HTTPError{
+			Code:     http.StatusUnauthorized,
+			Message:  "Unauthorized",
+			Internal: errors.New("GetUserRolesAndPermissions unauthorized"),
+		}
+	}
+	if !ctx.Can("manage_users") {
+		return &bolo.HTTPError{
+			Code:     http.StatusForbidden,
+			Message:  "Forbidden",
+			Internal: errors.New("GetUserRolesAndPermissions forbidden"),
+		}
+	}
+
 	appStruct := ctx.App.(*bolo.AppStruct)
 	r := UserRolesResponse{Roles: appStruct.RolesList}
 

@@ -1145,3 +1145,60 @@ func TestForgotPasswordRejectsUnsafeRedirectBeforeChangingPasswordOrConsumingTok
 	assert.Equal(t, http.StatusOK, jsonResponse.Code)
 	assert.Empty(t, jsonResponse.Header().Get(echo.HeaderLocation))
 }
+
+func TestACLPermissionMetadataRequiresManageUsers(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+	app := NewApp(t)
+	assert.NoError(t, app.SetRolePermission("owner", "manage_users", false))
+
+	makeToken := func(role, suffix string) string {
+		actor := &user_models.UserModel{
+			Username: "sec07-" + suffix, Email: "sec07-" + suffix + "@example.com", DisplayName: "ACL Test", Active: true,
+		}
+		assert.NoError(t, actor.SetRoles([]string{role}))
+		assert.NoError(t, actor.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+		t.Cleanup(func() { actor.Delete() })
+		tokens, err := auth_oauth2_password.Oauth2GenerateAndSaveToken(app.NewRequestContext(&bolo.RequestContextOpts{App: app}), actor)
+		assert.NoError(t, err)
+		return tokens.AccessToken
+	}
+	memberToken := makeToken("owner", "member")
+	adminToken := makeToken("administrator", "admin")
+	request := func(token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/acl/permission", nil)
+		if token != "" {
+			req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		app.GetRouter().ServeHTTP(rec, req)
+		return rec
+	}
+
+	unauthenticated := request("")
+	assert.Equal(t, http.StatusUnauthorized, unauthenticated.Code)
+	assert.NotContains(t, unauthenticated.Body.String(), "roles")
+	assert.NotContains(t, unauthenticated.Body.String(), "administrator")
+	assert.NotContains(t, unauthenticated.Body.String(), "owner")
+
+	forbidden := request(memberToken)
+	assert.Equal(t, http.StatusForbidden, forbidden.Code)
+	assert.NotContains(t, forbidden.Body.String(), "roles")
+	assert.NotContains(t, forbidden.Body.String(), "administrator")
+	assert.NotContains(t, forbidden.Body.String(), "owner")
+
+	admin := request(adminToken)
+	assert.Equal(t, http.StatusOK, admin.Code)
+	var metadata map[string]json.RawMessage
+	assert.NoError(t, json.Unmarshal(admin.Body.Bytes(), &metadata))
+	assert.ElementsMatch(t, []string{"roles", "permissions"}, func() []string {
+		keys := make([]string, 0, len(metadata))
+		for key := range metadata {
+			keys = append(keys, key)
+		}
+		return keys
+	}())
+	assert.Contains(t, string(metadata["roles"]), "administrator")
+}

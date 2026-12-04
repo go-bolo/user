@@ -46,7 +46,7 @@ Routes below are the actual registrations from `UserPlugin.BindRoutes` plus the 
 | Method | Path | Auth / permission |
 | ------ | ---- | ----------------- |
 | GET | `/user-settings` | No permission check in code; returns public app config plus authenticated user data/permissions when a session is authenticated. Handler defined in `handlers.go` (owned by the authentication doc). |
-| GET | `/acl/permission` | No authentication or permission check in code. Returns the app `RolesList` map. |
+| GET | `/acl/permission` | Requires authentication (401 otherwise) and `manage_users` (403 otherwise). Returns only the app `RolesList` and the currently empty `permissions` field to authorized users. |
 | POST | `/acl/user/:userID/roles` | Requires authenticated request (401 otherwise) and `manage_users` permission (403 otherwise). 404 when the user does not exist. |
 | GET | `/api/user` | No check in the controller; `QueryAndCountFromRequest` silently returns an empty list and count 0 when the caller lacks `find_user`. |
 | GET | `/api/user/count` | Same silent `find_user` gate as the list endpoint. |
@@ -208,7 +208,7 @@ Framework-level variables consumed indirectly: `GO_ENV` (env in client config), 
 - `Controller.FindAllPageHandler` (HTML list with `user/teaser` render) and `Controller.FindOnePageHandler` (HTML profile page) are implemented but not bound to any route inside this module. They appear to be intended for host apps/themes to register; JSON content negotiation in both handlers delegates to `Query`/`FindOne`. Needs human confirmation on the intended registration point.
 - `updates.GetMigrations()` returns an empty slice; `updates.AddNewPasswordEmailTemplateChange` is a no-op migration variable that is not referenced anywhere. It is unclear whether host apps are expected to register `updates.GetMigrations()` or whether this is dead code.
 - `errors/session.go` is an empty placeholder package (`var ()`); no error values are exported by this feature yet.
-- `Controller.GetUserRolesAndPermissions` performs no authentication/permission check and returns the whole `RolesList`; the `permissions` field of the response is declared as `string` and never populated (always empty). Whether this endpoint should require a permission is an open security question.
+- `Controller.GetUserRolesAndPermissions` now checks authentication and `manage_users` in the handler before reading/returning `RolesList`; unauthorized responses do not include role metadata. The `permissions` response field remains an empty string for compatibility.
 - `opts.IsHTML` exists in `QueryAndCountFromRequestCfg` but is never read by `QueryAndCountFromRequest`; its intended behavior is unimplemented.
 - The `users` DDL in the `"init"` migration declares `locationState`, `country` (default `'BR'`) and `city` columns that have no counterpart in `UserModel`, and declares duplicate unique keys on `email` and `username`. Keeping them is intentional per the DDL, but they are unmaintained by the Go model.
 - `UserModel.Save` sets `CreatedAt` from a new global clock (`clock.New().Now()`) instead of the app clock used for `UpdatedAt`; in tests the global clock is mocked, but in an app with a custom clock the two timestamps may diverge.

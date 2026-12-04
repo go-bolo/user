@@ -69,8 +69,10 @@
 
 **Código:** `Controller.go` (`GetUserRolesAndPermissions`), `UserPlugin.go`; teste em `SecurityFindings_test.go`.
 
-- [ ] Adotar padrão conservador: exigir `IsAuthenticated` e `manage_users` no próprio handler antes de devolver `RolesList`; não confiar apenas na configuração da rota. Se o host confirmar necessidade de exposição pública, documentar essa decisão e limitar o payload, em vez de deixar o endpoint implicitamente aberto.
-- [ ] Converter o teste anônimo para exigir 401 e ausência de roles; testar usuário sem permissão (403) e administrador (200 com apenas os metadados necessários).
+- [x] Exigir `IsAuthenticated` (401) e `manage_users` (403) dentro do handler antes de ler/devolver `RolesList`; a resposta admin 200 mantém apenas `roles` e `permissions` para não quebrar o contrato, sem exposição para visitantes.
+- [x] Testar a rota HTTP anônima (401) e usuário sem permissão (403), ambos sem nomes/role metadata na resposta; administrador autorizado recebe 200 com exatamente as chaves `roles` e `permissions`.
+- **Validação SEC-07:** `go test . -run '^TestACLPermissionMetadataRequiresManageUsers$' -count=1 -v` — passou. `go test ./...` — passou em todos os pacotes.
+- **Ressalva SEC-07:** `permissions` permanece string vazia no payload existente por compatibilidade; não é preenchida nem exposta a chamadas não autorizadas.
 
 ## 8. Encerramento e operação
 
