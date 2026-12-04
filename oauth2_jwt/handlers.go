@@ -8,6 +8,7 @@ import (
 	"github.com/go-bolo/bolo"
 	user_models "github.com/go-bolo/user/models"
 	user_oauth2_password "github.com/go-bolo/user/oauth2_password"
+	"github.com/go-bolo/user/security"
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
@@ -56,6 +57,10 @@ func registerLoginActivity(userID uint64) {
 func AuthenticationJWTHandler(c echo.Context) error {
 	var body oauth2PasswordRequestBody
 	ctx := c.(*bolo.RequestContext)
+	plugin, ok := ctx.App.GetPlugin("AuthOauth2JWT").(*Oauth2JWTPlugin)
+	if !ok || plugin.LoginThrottle == nil {
+		return throttleUnavailableError(security.ErrThrottleUnavailable)
+	}
 
 	if err := c.Bind(&body); err != nil {
 		return c.NoContent(http.StatusNotFound)
@@ -65,15 +70,19 @@ func AuthenticationJWTHandler(c echo.Context) error {
 		return err
 	}
 
+	identifier := security.NormalizeLoginIdentifier(body.Email)
+	allowed, err := plugin.LoginThrottle.CanLogin(identifier, c)
+	if err != nil {
+		return throttleUnavailableError(err)
+	}
+	if !allowed {
+		return invalidJWTLogin(c)
+	}
+
 	valid, err := user_oauth2_password.ValidUsernamePassword(body.Email, body.Password)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			result := authenticationJWTJSONResponseError{}
-			result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
-				Status:  "danger",
-				Message: "Usuário não encontrado ou não possuí senha cadastrada.",
-			})
-			return c.JSON(400, &result)
+			return recordJWTLoginFailure(c, plugin.LoginThrottle, identifier)
 		}
 
 		logrus.WithFields(logrus.Fields{
@@ -83,12 +92,7 @@ func AuthenticationJWTHandler(c echo.Context) error {
 	}
 
 	if !valid {
-		result := authenticationJWTJSONResponseError{}
-		result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
-			Status:  "danger",
-			Message: "Email ou senha incorretos.",
-		})
-		return c.JSON(400, &result)
+		return recordJWTLoginFailure(c, plugin.LoginThrottle, identifier)
 	}
 
 	var userRecord user_models.UserModel
@@ -122,6 +126,9 @@ func AuthenticationJWTHandler(c echo.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := plugin.LoginThrottle.OnLoginSuccess(identifier, c); err != nil {
+		return throttleUnavailableError(err)
+	}
 
 	registerLoginActivity(userRecord.ID)
 
@@ -133,6 +140,30 @@ func AuthenticationJWTHandler(c echo.Context) error {
 	}
 
 	return c.JSON(200, &resp)
+}
+
+func recordJWTLoginFailure(c echo.Context, throttle *security.LoginThrottle, identifier string) error {
+	if err := throttle.OnLoginFail(identifier, c); err != nil {
+		return throttleUnavailableError(err)
+	}
+	return invalidJWTLogin(c)
+}
+
+func invalidJWTLogin(c echo.Context) error {
+	result := authenticationJWTJSONResponseError{}
+	result.Messages = append(result.Messages, bolo.BaseErrorResponseMessage{
+		Status:  "danger",
+		Message: "Email ou senha incorretos.",
+	})
+	return c.JSON(http.StatusBadRequest, &result)
+}
+
+func throttleUnavailableError(err error) error {
+	return &bolo.HTTPError{
+		Code:     http.StatusServiceUnavailable,
+		Message:  "Authentication temporarily unavailable",
+		Internal: err,
+	}
 }
 
 type refreshTokenRequestBody struct {

@@ -3,6 +3,7 @@ package user_oauth2_jwt
 import (
 	"github.com/go-bolo/bolo"
 	user_oauth2_password "github.com/go-bolo/user/oauth2_password"
+	"github.com/go-bolo/user/security"
 	"github.com/gookit/event"
 	"github.com/sirupsen/logrus"
 )
@@ -15,7 +16,8 @@ import (
 type Oauth2JWTPlugin struct {
 	bolo.Pluginer
 
-	Name string
+	Name          string
+	LoginThrottle *security.LoginThrottle
 }
 
 func (p *Oauth2JWTPlugin) GetName() string {
@@ -24,6 +26,7 @@ func (p *Oauth2JWTPlugin) GetName() string {
 
 func (p *Oauth2JWTPlugin) Init(app bolo.App) error {
 	logrus.Debug(p.GetName() + ".Init Running")
+	p.LoginThrottle = security.NewLoginThrottle(app)
 
 	app.GetEvents().On("configuration", event.ListenerFunc(func(e event.Event) error {
 		// storage compartilhado com o oauth2_password (mesmo Redis/DB):
@@ -40,6 +43,10 @@ func (p *Oauth2JWTPlugin) Init(app bolo.App) error {
 
 	app.GetEvents().On("bindRoutes", event.ListenerFunc(func(e event.Event) error {
 		return p.BindRoutes(app)
+	}), event.Normal)
+
+	app.GetEvents().On("close", event.ListenerFunc(func(e event.Event) error {
+		return p.LoginThrottle.Close()
 	}), event.Normal)
 
 	return nil
