@@ -87,6 +87,8 @@ Behavior:
 
 `ValidUsernamePassword(username, password)` loads the password record by username/e-mail and compares with bcrypt; returns `(false, nil)` on mismatch and surfaces `bcrypt.ErrMismatchedHashAndPassword` to callers for special-casing.
 
+New-password writes use one policy enforced by `security.ValidateNewPassword` and `PasswordModel.Generate`: at least 12 Unicode code points, at most 72 UTF-8 bytes (bcrypt's effective limit), and rejection of exact case-insensitive matches in the embedded maintained `security/common_passwords.txt` list. Passphrases and spaces are allowed; no composition rules are imposed. The same check is applied by self-service HTML/API change, both administrative aliases and reset before persistence/token consumption. Existing password hashes remain valid for authentication until changed.
+
 ### `AuthTokenModel` — table `authtokens`
 
 | Column | Type | Notes |

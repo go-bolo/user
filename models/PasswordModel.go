@@ -4,6 +4,7 @@ import (
 	"strconv"
 
 	"github.com/go-bolo/bolo"
+	"github.com/go-bolo/user/security"
 	"github.com/pkg/errors"
 	"gorm.io/gorm"
 
@@ -58,8 +59,10 @@ func (r *PasswordModel) Compare(password string) (bool, error) {
 
 func (r *PasswordModel) Generate(password string) ([]byte, error) {
 	if password == "" {
-		// 404 or empty
 		return nil, errors.New("password should not be empty")
+	}
+	if err := security.ValidateNewPassword(password); err != nil {
+		return nil, err
 	}
 
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)

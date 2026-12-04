@@ -706,13 +706,13 @@ func TestForgotPasswordValidTokenResetsPassword(t *testing.T) {
 	}
 	assert.NoError(t, u.Save(ctx))
 	defer u.Delete()
-	assert.NoError(t, u.SetPassword("old-password"))
+	assert.NoError(t, u.SetPassword("old-reset-password-strong"))
 	token, err := user_models.CreateAuthToken(u.GetID(), "resetPassword")
 	assert.NoError(t, err)
 	defer token.Delete()
 
 	body, err := json.Marshal(map[string]string{
-		"token": token.Token, "userID": u.GetID(), "newPassword": "new-reset-password", "rNewPassword": "new-reset-password",
+		"token": token.Token, "userID": u.GetID(), "newPassword": "new-reset-password-strong", "rNewPassword": "new-reset-password-strong",
 	})
 	assert.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/api/v2/auth/forgot-password/process", bytes.NewReader(body))
@@ -723,12 +723,15 @@ func TestForgotPasswordValidTokenResetsPassword(t *testing.T) {
 	controller := &user.AuthController{App: app}
 
 	assert.NoError(t, controller.ForgotPassword_Process(requestCtx))
+	validPassword, err := user_models.ValidUsernamePassword(u.Email, "new-reset-password-strong")
+	assert.NoError(t, err)
+	assert.True(t, validPassword)
 	var tokenCount int64
 	assert.NoError(t, app.GetDB().Model(&user_models.AuthTokenModel{}).Where("token = ?", token.Token).Count(&tokenCount).Error)
 	assert.Zero(t, tokenCount)
 	var updated user_models.UserModel
 	assert.NoError(t, app.GetDB().First(&updated, u.ID).Error)
-	validPassword, err := updated.ValidPassword("new-reset-password")
+	validPassword, err = updated.ValidPassword("new-reset-password-strong")
 	assert.NoError(t, err)
 	assert.True(t, validPassword)
 }
@@ -961,4 +964,103 @@ func TestLoginEndpointsFailClosedWhenThrottleRedisIsUnavailable(t *testing.T) {
 	oauthRec := httptest.NewRecorder()
 	app.GetRouter().ServeHTTP(oauthRec, oauthReq)
 	assert.Equal(t, http.StatusServiceUnavailable, oauthRec.Code)
+}
+
+func TestPasswordPolicyRejectsEveryWriteHandlerWithoutChangingHash(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+	app := NewApp(t)
+	assert.NoError(t, app.SetRolePermission("owner", "manage_users", true))
+
+	actor := &user_models.UserModel{
+		Username: gofakeit.UUID(), Email: gofakeit.UUID() + "@example.com", DisplayName: "Password Policy", Active: true,
+	}
+	assert.NoError(t, actor.SetRoles([]string{"owner"}))
+	assert.NoError(t, actor.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer actor.Delete()
+	const currentPassword = "current-safe-phrase"
+	assert.NoError(t, actor.SetPassword(currentPassword))
+
+	requestCtx := app.NewRequestContext(&bolo.RequestContextOpts{App: app})
+	accessToken, err := auth_oauth2_password.Oauth2GenerateAndSaveToken(requestCtx, actor)
+	assert.NoError(t, err)
+
+	getHash := func() string {
+		var passwordRecord user_models.PasswordModel
+		assert.NoError(t, user_models.FindPasswordByUserID(actor.GetID(), &passwordRecord))
+		return passwordRecord.Password
+	}
+	originalHash := getHash()
+	request := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, "application/json")
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+accessToken.AccessToken)
+		rec := httptest.NewRecorder()
+		app.GetRouter().ServeHTTP(rec, req)
+		return rec
+	}
+	weak := `{"newPassword":"short","rNewPassword":"short"}`
+	assert.Equal(t, http.StatusUnprocessableEntity, request("/auth/"+actor.GetID()+"/new-password", weak).Code)
+	assert.Equal(t, originalHash, getHash())
+	assert.Equal(t, http.StatusUnprocessableEntity, request("/auth/"+actor.GetID()+"/set-password", weak).Code)
+	assert.Equal(t, originalHash, getHash())
+
+	ownBody := `{"password":"` + currentPassword + `","newPassword":"short","rNewPassword":"short"}`
+	assert.Equal(t, http.StatusUnprocessableEntity, request("/api/v2/auth/change-password", ownBody).Code)
+	assert.Equal(t, originalHash, getHash())
+	assert.Equal(t, http.StatusUnprocessableEntity, request("/auth/change-password", ownBody).Code)
+	assert.Equal(t, originalHash, getHash())
+
+	mismatchedConfirmation := `{"password":"` + currentPassword + `","newPassword":"a safe passphrase","rNewPassword":"a different passphrase"}`
+	assert.NotEqual(t, http.StatusOK, request("/api/v2/auth/change-password", mismatchedConfirmation).Code)
+	assert.Equal(t, originalHash, getHash())
+
+	resetToken, err := user_models.CreateAuthToken(actor.GetID(), "resetPassword")
+	assert.NoError(t, err)
+	defer resetToken.Delete()
+	resetBody, err := json.Marshal(map[string]string{
+		"token": resetToken.Token, "userID": actor.GetID(), "newPassword": "short", "rNewPassword": "short",
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusUnprocessableEntity, request("/api/v2/auth/forgot-password/process", string(resetBody)).Code)
+	assert.Equal(t, originalHash, getHash())
+	var tokenCount int64
+	assert.NoError(t, app.GetDB().Model(&user_models.AuthTokenModel{}).Where("token = ?", resetToken.Token).Count(&tokenCount).Error)
+	assert.EqualValues(t, 1, tokenCount, "rejected password must not consume the reset token")
+}
+
+func TestPasswordModelRejectsPolicyWithoutChangingHashAndStrongPasswordAuthenticates(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+	app := NewApp(t)
+	account := &user_models.UserModel{
+		Username: gofakeit.UUID(), Email: gofakeit.UUID() + "@example.com", DisplayName: "Password Model", Active: true,
+	}
+	assert.NoError(t, account.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer account.Delete()
+	const initialPassword = "initial-safe-phrase"
+	assert.NoError(t, account.SetPassword(initialPassword))
+
+	var original user_models.PasswordModel
+	assert.NoError(t, user_models.FindPasswordByUserID(account.GetID(), &original))
+	for _, rejected := range []string{"short", "password1234", strings.Repeat("a", 73)} {
+		assert.Error(t, account.SetPassword(rejected))
+		var current user_models.PasswordModel
+		assert.NoError(t, user_models.FindPasswordByUserID(account.GetID(), &current))
+		assert.Equal(t, original.Password, current.Password)
+	}
+	assert.NoError(t, account.SetPassword(strings.Repeat("x", 72)))
+	validAtLimit, err := user_models.ValidUsernamePassword(account.Email, strings.Repeat("x", 72))
+	assert.NoError(t, err)
+	assert.True(t, validAtLimit)
+
+	const strongPassword = "a calm green meadow"
+	assert.NoError(t, account.SetPassword(strongPassword))
+	valid, err := user_models.ValidUsernamePassword(account.Email, strongPassword)
+	assert.NoError(t, err)
+	assert.True(t, valid)
 }

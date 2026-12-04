@@ -51,8 +51,10 @@
 
 **Código:** `AuthController.go` (`SetPasswordBody`, `ChangeOwnPasswordBody`, `ForgotPassword_Process_RequestBody`) e, se preciso, validação reutilizada pelos handlers; testes em `SecurityFindings_test.go`.
 
-- [ ] Aplicar a mesma política a troca própria HTML/API, definição administrativa (ambos os aliases) e reset: mínimo de **12 caracteres**, permitir frases-senha e impedir senhas comuns/comprometidas com mecanismo mantido e testável. Não impor regras arbitrárias de composição. Considerar o limite efetivo de **72 bytes do bcrypt**: rejeitar entradas acima desse limite com erro claro, ou definir migração de hashing antes de aceitá-las; não truncar silenciosamente. A política vale somente para senha nova, não para autenticação de senhas existentes, que continuam válidas até troca/reset.
-- [ ] Converter o teste que aceitava `abc` em rejeição sem alteração de hash; testar cada fluxo, limites 11/12 caracteres, senha longa dentro do limite em bytes, entrada acima de 72 bytes, senha comum e confirmação divergente. Confirmar que uma senha forte é gravada e autentica.
+- [x] Aplicar `security.ValidateNewPassword` em todos os fluxos HTML/API, ambos os aliases administrativos e reset, com validação final também em `PasswordModel.Generate`. A política exige pelo menos 12 caracteres Unicode, aceita frases-senha/ espaços sem regras de composição, bloqueia correspondências exatas case-insensitive da lista mantida `security/common_passwords.txt`, e rejeita acima de 72 bytes UTF-8 (limite bcrypt) sem truncamento. Autenticação de hashes existentes não aplica a política nova.
+- [x] Testar 11/12 caracteres, 72/73 bytes e caracteres multibyte, lista comum, frase-senha sem composição, confirmação divergente e rejeição sem alteração de hash nos fluxos HTML/API/admin aliases/reset; reset inválido preserva token. Confirmar gravação e autenticação de senha forte.
+- **Validação SEC-04:** `go test ./security -run '^TestValidateNewPassword' -count=1` — passou. `go test . -run '^TestPassword' -count=1 -v` — passou (inclui fluxos de escrita e hash inalterado). `go test ./...` — passou em todos os pacotes.
+- **Ressalva SEC-04:** a lista embutida é uma denylist local curada, não uma consulta online nem um corpus completo de todas as credenciais vazadas; mantenedores podem atualizá-la sem dependência externa. Valores recusados não são registrados em logs ou documentação.
 
 ## 6. SEC-06 — restringir redirecionamento após reset (média)
 

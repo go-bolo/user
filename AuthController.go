@@ -12,6 +12,7 @@ import (
 	auth_helpers "github.com/go-bolo/user/helpers"
 	user_models "github.com/go-bolo/user/models"
 	auth_oauth2_password "github.com/go-bolo/user/oauth2_password"
+	"github.com/go-bolo/user/security"
 	"github.com/labstack/echo/v4"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
@@ -51,7 +52,7 @@ type SignupResponse struct {
 }
 
 type SetPasswordBody struct {
-	NewPassword  string `json:"newPassword,omitempty" validate:"required,min=3"`
+	NewPassword  string `json:"newPassword,omitempty" validate:"required"`
 	RNewPassword string `json:"rNewPassword,omitempty" validate:"required,eqfield=NewPassword"`
 }
 
@@ -62,7 +63,7 @@ func (b *SetPasswordBody) ToJSON() string {
 
 type ChangeOwnPasswordBody struct {
 	Password     string `json:"password,omitempty" form:"password"`
-	NewPassword  string `json:"newPassword,omitempty" form:"newPassword" validate:"required,min=3"`
+	NewPassword  string `json:"newPassword,omitempty" form:"newPassword" validate:"required"`
 	RNewPassword string `json:"rNewPassword,omitempty" form:"rNewPassword" validate:"required,eqfield=NewPassword"`
 }
 
@@ -271,6 +272,9 @@ func (ctl *AuthController) ChangeOwnPasswordApi(c echo.Context) error {
 	if err := c.Validate(&body); err != nil {
 		return err
 	}
+	if err := validateNewPassword(body.NewPassword); err != nil {
+		return err
+	}
 
 	record := ctx.AuthenticatedUser.(*user_models.UserModel)
 
@@ -371,6 +375,9 @@ func (ctl *AuthController) ChangeOwnPassword(c echo.Context) error {
 	if err := c.Validate(&body); err != nil {
 		return err
 	}
+	if err := validateNewPassword(body.NewPassword); err != nil {
+		return err
+	}
 
 	record := ctx.AuthenticatedUser.(*user_models.UserModel)
 
@@ -446,13 +453,15 @@ func (ctl *AuthController) SetPassword(c echo.Context) error {
 	if err := c.Validate(&body); err != nil {
 		return err
 	}
-
 	if !ctx.Can("manage_users") {
 		return &bolo.HTTPError{
 			Code:     http.StatusForbidden,
 			Message:  "Forbidden",
 			Internal: errors.New("SetPassword forbidden"),
 		}
+	}
+	if err := validateNewPassword(body.NewPassword); err != nil {
+		return err
 	}
 
 	var record user_models.UserModel
@@ -788,7 +797,7 @@ func (ctl *AuthController) ForgotPassword_ResetPage(c echo.Context) error {
 type ForgotPassword_Process_RequestBody struct {
 	Token            string      `json:"token" form:"token" validate:"required"`
 	UserID           json.Number `json:"userID" form:"userID" validate:"required"`
-	NewPassword      string      `json:"newPassword" form:"newPassword" validate:"required,min=3"`
+	NewPassword      string      `json:"newPassword" form:"newPassword" validate:"required"`
 	RNewPassword     string      `json:"rNewPassword" form:"rNewPassword" validate:"required,eqfield=NewPassword"`
 	RedirectOnSucess string      `json:"redirectOnSucess" form:"redirectOnSucess"`
 }
@@ -839,6 +848,9 @@ func (ctl *AuthController) ForgotPassword_Process(c echo.Context) error {
 			Internal: errors.New("auth.forgot-password.token.invalid"),
 		}
 	}
+	if err := validateNewPassword(body.NewPassword); err != nil {
+		return err
+	}
 
 	err = u.SetPassword(body.NewPassword)
 	if err != nil {
@@ -874,6 +886,13 @@ func (ctl *AuthController) ForgotPassword_Process(c echo.Context) error {
 	return c.JSON(http.StatusOK, EmptySuccessResponse{
 		Messages: ctx.GetResponseMessages(),
 	})
+}
+
+func validateNewPassword(password string) error {
+	if err := security.ValidateNewPassword(password); err != nil {
+		return &bolo.HTTPError{Code: http.StatusUnprocessableEntity, Message: err.Error(), Internal: err}
+	}
+	return nil
 }
 
 type NewAuthControllerCFG struct {
