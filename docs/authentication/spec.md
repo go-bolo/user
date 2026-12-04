@@ -60,7 +60,7 @@ Routes below are exactly those registered by `AuthPlugin.BindRoutes`. Authentica
 | POST | `/auth/:userID/new-password` | Permission `manage_users` required (else `403`). Body: `newPassword` (required, min 3), `rNewPassword` (required, must equal). We.js compatibility alias. Returns `200` `{}`. |
 | POST | `/auth/:userID/set-password` | Same as `/auth/:userID/new-password`. |
 | POST | `/api/v2/auth/change-password` | Authenticated user required (else `403`). Same body/validation as `POST /auth/change-password`; wrong current password → `422`; success → `200` `{"messages":[...]}`. |
-| POST | `/api/v2/auth/forgot-password/process` | Public + valid reset token. Body: `token` (required), `userID` (required, JSON number), `newPassword` (required, min 3), `rNewPassword` (required, must equal), `redirectOnSucess` (optional URL). Invalid token → `400`; success consumes the token, sends `AuthChangePasswordEmail` and returns `200` `{"messages":[...]}` or redirects `302` to `redirectOnSucess`. |
+| POST | `/api/v2/auth/forgot-password/process` | Public + valid reset token. Body: `token` (required), `userID` (required, JSON number), `newPassword` (required), `rNewPassword` (required, must equal), `redirectOnSucess` (optional local path beginning with a single `/`). Invalid token or unsafe destination → `400`; success consumes the token, sends `AuthChangePasswordEmail` and returns `200` `{"messages":[...]}` when destination is absent or redirects `302` to the local path. |
 | POST | `/auth/facebook/app-login-code` | Public. Facebook app-code login; implemented by `FacebookAuthController` — documented in [../facebook-auth/guide.md](../facebook-auth/guide.md). |
 
 Global middleware applied to all routes (including the table above): `session.Middleware` (Redis store) and `sessionAuthenticationMiddleware`, which skips paths prefixed with `/health` or `/public`.
@@ -186,8 +186,9 @@ Two independent endpoints:
    - Valid token: renders `auth/forgot-password-reset-page`.
    - `POST` on this page only binds/validates the body; it does not alter the password.
 3. **Process** — `POST /api/v2/auth/forgot-password/process` with `token`, `userID`, `newPassword`, `rNewPassword`, optional `redirectOnSucess`:
-   - Invalid token → `400` `auth.forgot-password.token.invalid`.
-   - Success: `UserModel.SetPassword` (bcrypt update), the token record is hard-deleted (single use), `AuthChangePasswordEmail` is sent asynchronously, success message `Senha alterada com sucesso` is returned (JSON `200`) or the client is redirected `302` to `redirectOnSucess`.
+    - Invalid token → `400` `auth.forgot-password.token.invalid`.
+    - A supplied `redirectOnSucess` is validated before password write or token consumption. Only a local path beginning with one `/` is accepted; scheme/authority, `//`, backslashes, controls, and encoded/ambiguous variants return `400`.
+    - Success: `UserModel.SetPassword` (bcrypt update), the token record is hard-deleted (single use), `AuthChangePasswordEmail` is sent asynchronously, success message `Senha alterada com sucesso` is returned (JSON `200`) when no destination is supplied or the client is redirected `302` to the validated local path.
 
 ### Change own password
 

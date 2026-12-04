@@ -3,7 +3,10 @@ package user
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/go-bolo/bolo"
 	"github.com/go-bolo/emails"
@@ -829,6 +832,13 @@ func (ctl *AuthController) ForgotPassword_Process(c echo.Context) error {
 		}
 		return err
 	}
+	if body.RedirectOnSucess != "" && !isSafeLocalRedirect(body.RedirectOnSucess) {
+		return &bolo.HTTPError{
+			Code:     http.StatusBadRequest,
+			Message:  "invalid redirect destination",
+			Internal: errors.New("invalid password reset redirect destination"),
+		}
+	}
 
 	u := user_models.UserModel{}
 	err := user_models.UserFindOne(body.UserID.String(), &u)
@@ -893,6 +903,46 @@ func validateNewPassword(password string) error {
 		return &bolo.HTTPError{Code: http.StatusUnprocessableEntity, Message: err.Error(), Internal: err}
 	}
 	return nil
+}
+
+func isSafeLocalRedirect(destination string) bool {
+	if !strings.HasPrefix(destination, "/") || strings.HasPrefix(destination, "//") {
+		return false
+	}
+
+	current := destination
+	for depth := 0; depth < 8; depth++ {
+		for _, character := range current {
+			if character == '\\' || unicode.IsControl(character) {
+				return false
+			}
+		}
+
+		parsed, err := url.Parse(current)
+		if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Opaque != "" || parsed.User != nil {
+			return false
+		}
+		if !strings.HasPrefix(parsed.Path, "/") || strings.HasPrefix(parsed.Path, "//") {
+			return false
+		}
+		for _, part := range []string{parsed.Path, parsed.RawQuery, parsed.Fragment} {
+			for _, character := range part {
+				if character == '\\' || unicode.IsControl(character) {
+					return false
+				}
+			}
+		}
+
+		decoded, err := url.PathUnescape(current)
+		if err != nil {
+			return false
+		}
+		if decoded == current {
+			return true
+		}
+		current = decoded
+	}
+	return false
 }
 
 type NewAuthControllerCFG struct {

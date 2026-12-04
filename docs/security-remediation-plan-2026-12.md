@@ -60,8 +60,10 @@
 
 **Código:** `AuthController.go` (`ForgotPassword_Process`); teste em `SecurityFindings_test.go`.
 
-- [ ] Manter o nome de campo existente `redirectOnSucess` para não quebrar clientes, mas aceitar **somente caminho local iniciado por uma única `/`**; rejeitar URL absoluta, `//host`, barras invertidas, caracteres de controle e formas ambíguas que o navegador interprete como origem externa. Validar o destino **antes** de gravar a senha ou consumir o token; responder 400 ao destino inválido. Sem destino, manter JSON 200.
-- [ ] Converter a reprodução para exigir ausência de `Location` externo, senha original inalterada e token ainda utilizável após destino rejeitado. Testar `https://attacker.example`, `//host`, `javascript:`, variantes com `\\`/CRLF, caminho local válido e ausência de redirecionamento.
+- [x] Manter `redirectOnSucess`; aceitar somente caminho local iniciado por uma `/`. Validar também valores decodificados em camadas para rejeitar scheme/authority, `//`, barras invertidas, controles, slash/backslash codificados e formas ambíguas. A rejeição (400) ocorre antes de consultar/gravar senha ou consumir token; destino ausente mantém JSON 200.
+- [x] Testar URL absoluta, `//host`, `javascript:`, barras invertidas literais/codificadas, slash codificado e duplamente codificado, CRLF literal/codificado; cada rejeição confirma hash inalterado, token persistente e ausência de `Location`. Caminho local com query reseta a senha e retorna o próprio `Location`; sem destino retorna JSON 200 sem `Location`.
+- **Validação SEC-06:** `go test . -run '^TestForgotPasswordRejectsUnsafeRedirectBeforeChangingPasswordOrConsumingToken$' -count=1 -v` — passou. `go test ./...` — passou em todos os pacotes.
+- **Ressalva SEC-06:** a validação é deliberadamente estrita; destinos relativos sem `/` inicial e URLs externas agora recebem 400. Não foi alterado o nome de campo legado.
 
 ## 7. SEC-07 — restringir metadados ACL (baixa)
 

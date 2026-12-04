@@ -1064,3 +1064,84 @@ func TestPasswordModelRejectsPolicyWithoutChangingHashAndStrongPasswordAuthentic
 	assert.NoError(t, err)
 	assert.True(t, valid)
 }
+
+func TestForgotPasswordRejectsUnsafeRedirectBeforeChangingPasswordOrConsumingToken(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+	app := NewApp(t)
+	account := &user_models.UserModel{
+		Username: gofakeit.UUID(), Email: gofakeit.UUID() + "@example.com", DisplayName: "Reset Redirect", Active: true,
+	}
+	assert.NoError(t, account.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer account.Delete()
+	const originalPassword = "original-safe-phrase"
+	assert.NoError(t, account.SetPassword(originalPassword))
+
+	getHash := func() string {
+		var record user_models.PasswordModel
+		assert.NoError(t, user_models.FindPasswordByUserID(account.GetID(), &record))
+		return record.Password
+	}
+	originalHash := getHash()
+	token, err := user_models.CreateAuthToken(account.GetID(), "resetPassword")
+	assert.NoError(t, err)
+	defer token.Delete()
+
+	request := func(redirect, password string, includeRedirect bool) *httptest.ResponseRecorder {
+		body := map[string]string{
+			"token": token.Token, "userID": account.GetID(), "newPassword": password, "rNewPassword": password,
+		}
+		if includeRedirect {
+			body["redirectOnSucess"] = redirect
+		}
+		payload, err := json.Marshal(body)
+		assert.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/api/v2/auth/forgot-password/process", bytes.NewReader(payload))
+		req.Header.Set(echo.HeaderContentType, "application/json")
+		rec := httptest.NewRecorder()
+		app.GetRouter().ServeHTTP(rec, req)
+		return rec
+	}
+
+	unsafeDestinations := []string{
+		"https://attacker.example/path",
+		"//attacker.example/path",
+		"javascript:alert(1)",
+		"/\\\\attacker.example/path",
+		"/%5c%5cattacker.example/path",
+		"/%2f%2fattacker.example/path",
+		"/%252f%252fattacker.example/path",
+		"/account\r\nLocation: https://attacker.example",
+		"/%0d%0aLocation:%20https://attacker.example",
+	}
+	for _, destination := range unsafeDestinations {
+		rec := request(destination, "replacement-safe-phrase", true)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "destination %q must be rejected", destination)
+		assert.Empty(t, rec.Header().Get(echo.HeaderLocation))
+		assert.Equal(t, originalHash, getHash())
+		var tokenCount int64
+		assert.NoError(t, app.GetDB().Model(&user_models.AuthTokenModel{}).Where("token = ?", token.Token).Count(&tokenCount).Error)
+		assert.EqualValues(t, 1, tokenCount, "invalid destination must not consume reset token")
+	}
+
+	local := "/account/security?tab=password"
+	validResponse := request(local, "replacement-safe-phrase", true)
+	assert.Equal(t, http.StatusFound, validResponse.Code)
+	assert.Equal(t, local, validResponse.Header().Get(echo.HeaderLocation))
+	valid, err := user_models.ValidUsernamePassword(account.Email, "replacement-safe-phrase")
+	assert.NoError(t, err)
+	assert.True(t, valid)
+	var tokenCount int64
+	assert.NoError(t, app.GetDB().Model(&user_models.AuthTokenModel{}).Where("token = ?", token.Token).Count(&tokenCount).Error)
+	assert.Zero(t, tokenCount)
+
+	jsonToken, err := user_models.CreateAuthToken(account.GetID(), "resetPassword")
+	assert.NoError(t, err)
+	defer jsonToken.Delete()
+	token = jsonToken
+	jsonResponse := request("", "another-safe-phrase", false)
+	assert.Equal(t, http.StatusOK, jsonResponse.Code)
+	assert.Empty(t, jsonResponse.Header().Get(echo.HeaderLocation))
+}
