@@ -30,7 +30,47 @@ type FindOneJSONResponse struct {
 }
 
 type RequestBody struct {
-	Record *user_models.UserModel `json:"user"`
+	Record *UserWriteModel `json:"user"`
+}
+
+// UserWriteModel contains only fields that can be changed through the generic
+// user CRUD endpoints. Pointer fields preserve PATCH semantics for omitted keys.
+type UserWriteModel struct {
+	DisplayName *string `json:"displayName"`
+	FullName    *string `json:"fullName"`
+	Biography   *string `json:"biography"`
+	Gender      *string `json:"gender"`
+	Language    *string `json:"language"`
+	AcceptTerms *bool   `json:"acceptTerms"`
+	Birthdate   *string `json:"birthdate"`
+	Phone       *string `json:"phone"`
+}
+
+func (body *UserWriteModel) Apply(record *user_models.UserModel) {
+	if body.DisplayName != nil {
+		record.DisplayName = *body.DisplayName
+	}
+	if body.FullName != nil {
+		record.FullName = *body.FullName
+	}
+	if body.Biography != nil {
+		record.Biography = *body.Biography
+	}
+	if body.Gender != nil {
+		record.Gender = *body.Gender
+	}
+	if body.Language != nil {
+		record.Language = *body.Language
+	}
+	if body.AcceptTerms != nil {
+		record.AcceptTerms = *body.AcceptTerms
+	}
+	if body.Birthdate != nil {
+		record.Birthdate = *body.Birthdate
+	}
+	if body.Phone != nil {
+		record.Phone = *body.Phone
+	}
 }
 
 type TeaserTPL struct {
@@ -101,7 +141,10 @@ func (ctl *Controller) Create(c echo.Context) error {
 		return c.NoContent(http.StatusNotFound)
 	}
 
-	record := body.Record
+	record := &user_models.UserModel{}
+	if body.Record != nil {
+		body.Record.Apply(record)
+	}
 	record.ID = 0
 	record.Username = uuid.New().String()
 
@@ -237,7 +280,7 @@ func (ctl *Controller) Update(c echo.Context) error {
 
 	record.LoadData()
 
-	body := FindOneJSONResponse{Record: &record}
+	body := RequestBody{}
 
 	if err := c.Bind(&body); err != nil {
 		logrus.WithFields(logrus.Fields{
@@ -249,6 +292,9 @@ func (ctl *Controller) Update(c echo.Context) error {
 			return err
 		}
 		return c.NoContent(http.StatusNotFound)
+	}
+	if body.Record != nil {
+		body.Record.Apply(&record)
 	}
 
 	err = record.Save(ctx)

@@ -527,3 +527,93 @@ func GetCurrentUser(t *testing.T) *user_models.UserModel {
 		CreatedAt:   time.Date(2017, 10, 11, 19, 46, 40, 0, time.UTC),
 	}
 }
+
+func TestGenericUserWritesIgnorePrivilegedFields(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+
+	app := NewApp(t)
+	assert.NoError(t, app.SetRolePermission("owner", "update_user", true))
+	assert.NoError(t, app.SetRolePermission("owner", "create_user", true))
+	assert.NoError(t, app.SetRolePermission("owner", "manage_users", false))
+
+	ctx := app.NewRequestContext(&bolo.RequestContextOpts{App: app})
+	actor := &user_models.UserModel{
+		Username:    "sec01-actor",
+		Email:       "sec01-actor@example.com",
+		DisplayName: "Actor",
+		Active:      true,
+	}
+	assert.NoError(t, actor.SetRoles([]string{"owner"}))
+	assert.NoError(t, actor.Save(ctx))
+	defer actor.Delete()
+
+	target := &user_models.UserModel{
+		Username:    "sec01-target",
+		Email:       "sec01-target@example.com",
+		DisplayName: "Before",
+		Active:      true,
+	}
+	assert.NoError(t, target.SetRoles([]string{"premium"}))
+	assert.NoError(t, target.Save(ctx))
+	defer target.Delete()
+
+	token, err := auth_oauth2_password.Oauth2GenerateAndSaveToken(ctx, actor)
+	assert.NoError(t, err)
+
+	request := func(method, path, body string, withToken bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, "application/json")
+		if withToken {
+			req.Header.Set(echo.HeaderAuthorization, "Bearer "+token.AccessToken)
+		}
+		rec := httptest.NewRecorder()
+		app.GetRouter().ServeHTTP(rec, req)
+		return rec
+	}
+
+	patchBody := `{"user":{"id":999,"username":"attacker","email":"attacker@example.com","displayName":"Updated","active":false,"blocked":true,"roles":["administrator"],"rolesText":"[\"administrator\"]"}}`
+	selfPatch := request(http.MethodPatch, "/api/user/"+actor.GetID(), patchBody, true)
+	assert.Equal(t, http.StatusOK, selfPatch.Code)
+	var storedActor user_models.UserModel
+	assert.NoError(t, app.GetDB().First(&storedActor, actor.ID).Error)
+	assert.Equal(t, "Updated", storedActor.DisplayName)
+	assert.Equal(t, "sec01-actor", storedActor.Username)
+	assert.Equal(t, "sec01-actor@example.com", storedActor.Email)
+	assert.Equal(t, []string{"owner"}, storedActor.GetRoles())
+
+	patch := request(http.MethodPatch, "/api/user/"+target.GetID(), patchBody, true)
+	assert.Equal(t, http.StatusOK, patch.Code)
+	var storedTarget user_models.UserModel
+	assert.NoError(t, app.GetDB().First(&storedTarget, target.ID).Error)
+	assert.Equal(t, "Updated", storedTarget.DisplayName)
+	assert.Equal(t, "sec01-target", storedTarget.Username)
+	assert.Equal(t, "sec01-target@example.com", storedTarget.Email)
+	assert.True(t, storedTarget.Active)
+	assert.False(t, storedTarget.Blocked)
+	assert.Equal(t, []string{"premium"}, storedTarget.GetRoles())
+
+	createBody := `{"user":{"id":999,"username":"attacker","email":"attacker@example.com","displayName":"Created","active":true,"blocked":true,"roles":["administrator"],"rolesText":"[\"administrator\"]"}}`
+	created := request(http.MethodPost, "/api/user", createBody, true)
+	assert.Equal(t, http.StatusCreated, created.Code)
+	var createResponse struct {
+		User user_models.UserModel `json:"user"`
+	}
+	assert.NoError(t, json.Unmarshal(created.Body.Bytes(), &createResponse))
+	defer createResponse.User.Delete()
+	assert.NotZero(t, createResponse.User.ID)
+	assert.NotEqual(t, "attacker", createResponse.User.Username)
+	assert.Empty(t, createResponse.User.GetRoles())
+	assert.False(t, createResponse.User.Active)
+	assert.False(t, createResponse.User.Blocked)
+	assert.Equal(t, "Created", createResponse.User.DisplayName)
+
+	assert.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/acl/user/"+target.GetID()+"/roles", `{"userRoles":["administrator"]}`, false).Code)
+	assert.Equal(t, http.StatusForbidden, request(http.MethodPost, "/acl/user/"+target.GetID()+"/roles", `{"userRoles":["administrator"]}`, true).Code)
+	assert.NoError(t, app.SetRolePermission("owner", "manage_users", true))
+	assert.Equal(t, http.StatusOK, request(http.MethodPost, "/acl/user/"+target.GetID()+"/roles", `{"userRoles":["administrator"]}`, true).Code)
+	assert.NoError(t, app.GetDB().First(&storedTarget, target.ID).Error)
+	assert.Equal(t, []string{"administrator"}, storedTarget.GetRoles())
+}
