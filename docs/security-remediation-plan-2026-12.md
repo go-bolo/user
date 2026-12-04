@@ -24,9 +24,9 @@
 **Código:** `AuthController.go` (`ForgotPassword_RequestWithIdentifier`, `ForgotPassword_ResetPage`, `ForgotPassword_Process`, `SendRequestResetPasswordEmail`); teste em `SecurityFindings_test.go`.
 
 - [x] Remover `resetTokenURL` do log de falha de envio e a concatenação de token em `HTTPError.Internal`. Os logs de criação/envio não registram mais os erros crus do provedor, que podem conter a URL/token; erros devolvidos pela criação do e-mail são genéricos. A entrega autorizada do token por e-mail foi preservada.
-- [x] Adicionar regressões para token inválido nos fluxos de página e API, verificando erro interno sem token. A árvore não contém `SecurityFindings_test.go` nem os testes de reprodução citados pelo plano; a captura do log de falha do provedor e o fluxo válido de reset não foram cobertos nesta etapa.
-- **Validação SEC-05:** `go test . -run '^TestForgotPasswordInvalidTokenDoesNotLeak$' -count=1` — passou. `go test ./...` — passou em todos os pacotes.
-- **Ressalva SEC-05:** o fluxo legado `ForgotPassword_Request` continua usando `emails.NewEmailWithTemplate` e `email.Send`; erros crus foram removidos dos logs, mas não foi possível exercitar envio bem-sucedido/falho sem plugin/provedor de e-mail de teste nesta árvore. A auditoria histórica permanece inalterada.
+- [x] Adicionar regressões para token inválido nos fluxos de página e API, verificando erro interno sem token; capturar os logs quando o envio está indisponível e confirmar ausência do token/URL; confirmar que token válido altera a senha e é consumido. A árvore não contém `SecurityFindings_test.go` nem os testes de reprodução citados pelo plano.
+- **Validação SEC-05:** `go test . -run '^TestForgotPassword(InvalidTokenDoesNotLeak|EmailUnavailableDoesNotLogResetToken|ValidTokenResetsPassword)$' -count=1 -v` — passou nos três testes. `go test ./...` — passou em todos os pacotes.
+- **Ressalva SEC-05:** a captura automatizada cobre a indisponibilidade por ausência de plugin de e-mail, não um servidor SMTP/provedor externo real; erros do provedor não são registrados crus pelo código deste módulo. A auditoria histórica permanece inalterada.
 
 ## 3. SEC-02 — cookie de sessão seguro (alta)
 

@@ -1,6 +1,7 @@
 package user_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -18,6 +19,7 @@ import (
 	auth_oauth2_password "github.com/go-bolo/user/oauth2_password"
 	"github.com/labstack/echo/v4"
 	"github.com/redis/go-redis/v9"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/alicebob/miniredis/v2"
@@ -653,4 +655,79 @@ func TestForgotPasswordInvalidTokenDoesNotLeak(t *testing.T) {
 	err = controller.ForgotPassword_ResetPage(pageCtx)
 	assert.Error(t, err)
 	assert.NotContains(t, err.Error(), secret)
+}
+
+func TestForgotPasswordEmailUnavailableDoesNotLogResetToken(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+
+	app := NewApp(t)
+	ctx := app.NewRequestContext(&bolo.RequestContextOpts{App: app})
+	u := &user_models.UserModel{
+		Username: "sec05-mail-user", Email: "sec05-mail-user@example.com", DisplayName: "Test", Active: true,
+	}
+	assert.NoError(t, u.Save(ctx))
+	defer u.Delete()
+
+	var logs bytes.Buffer
+	previousOutput := logrus.StandardLogger().Out
+	logrus.SetOutput(&logs)
+	t.Cleanup(func() { logrus.SetOutput(previousOutput) })
+
+	req := httptest.NewRequest(http.MethodPost, "/auth/forgot-password", strings.NewReader(`{"email":"sec05-mail-user@example.com"}`))
+	req.Header.Set(echo.HeaderContentType, "application/json")
+	req.Header.Set(echo.HeaderAccept, "application/json")
+	rec := httptest.NewRecorder()
+	app.GetRouter().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	var token user_models.AuthTokenModel
+	assert.NoError(t, app.GetDB().Where("userId = ? AND tokenType = ?", u.GetID(), "resetPassword").First(&token).Error)
+	defer token.Delete()
+	assert.NotEmpty(t, token.Token)
+	assert.NotContains(t, logs.String(), token.Token)
+	assert.NotContains(t, logs.String(), "resetTokenURL")
+	assert.NotContains(t, logs.String(), "/forgot-password/reset?t=")
+}
+
+func TestForgotPasswordValidTokenResetsPassword(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+
+	app := NewApp(t)
+	ctx := app.NewRequestContext(&bolo.RequestContextOpts{App: app})
+	u := &user_models.UserModel{
+		Username: "sec05-reset-user", Email: "sec05-reset-user@example.com", DisplayName: "Test", Active: true,
+	}
+	assert.NoError(t, u.Save(ctx))
+	defer u.Delete()
+	assert.NoError(t, u.SetPassword("old-password"))
+	token, err := user_models.CreateAuthToken(u.GetID(), "resetPassword")
+	assert.NoError(t, err)
+	defer token.Delete()
+
+	body, err := json.Marshal(map[string]string{
+		"token": token.Token, "userID": u.GetID(), "newPassword": "new-reset-password", "rNewPassword": "new-reset-password",
+	})
+	assert.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/auth/forgot-password/process", bytes.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, "application/json")
+	rec := httptest.NewRecorder()
+	echoCtx := app.GetRouter().NewContext(req, rec)
+	requestCtx := bolo.NewRequestContext(&bolo.RequestContextOpts{EchoContext: echoCtx})
+	controller := &user.AuthController{App: app}
+
+	assert.NoError(t, controller.ForgotPassword_Process(requestCtx))
+	var tokenCount int64
+	assert.NoError(t, app.GetDB().Model(&user_models.AuthTokenModel{}).Where("token = ?", token.Token).Count(&tokenCount).Error)
+	assert.Zero(t, tokenCount)
+	var updated user_models.UserModel
+	assert.NoError(t, app.GetDB().First(&updated, u.ID).Error)
+	validPassword, err := updated.ValidPassword("new-reset-password")
+	assert.NoError(t, err)
+	assert.True(t, validPassword)
 }
