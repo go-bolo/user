@@ -36,6 +36,7 @@ type RequestBody struct {
 // UserWriteModel contains only fields that can be changed through the generic
 // user CRUD endpoints. Pointer fields preserve PATCH semantics for omitted keys.
 type UserWriteModel struct {
+	Email       *string `json:"email"`
 	DisplayName *string `json:"displayName"`
 	FullName    *string `json:"fullName"`
 	Biography   *string `json:"biography"`
@@ -144,6 +145,9 @@ func (ctl *Controller) Create(c echo.Context) error {
 	record := &user_models.UserModel{}
 	if body.Record != nil {
 		body.Record.Apply(record)
+		if body.Record.Email != nil {
+			record.Email = *body.Record.Email
+		}
 	}
 	record.ID = 0
 	record.Username = uuid.New().String()

@@ -90,6 +90,18 @@ func sessionAuthenticationHandler(c echo.Context) error {
 	}
 
 	if savedUser.ID != 0 {
+		var password user_models.PasswordModel
+		if err := user_models.FindPasswordByUserID(userId, &password); err != nil {
+			return err
+		}
+		passwordHash, _ := sess.Values["passwordHash"].(string)
+		if password.Password == "" || passwordHash == "" || passwordHash != password.Password {
+			if err := DeleteUserSession(c); err != nil {
+				return err
+			}
+			return nil
+		}
+
 		logrus.WithFields(logrus.Fields{
 			"userId": savedUser.ID,
 		}).Debug("sessionAuthenticationHandler user authenticated")

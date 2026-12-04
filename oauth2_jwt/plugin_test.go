@@ -186,7 +186,15 @@ func TestJWTAuthenticateThrottleCoversFailuresAndResetsOnSuccess(t *testing.T) {
 	}
 	locked := loginAt(blocked.Email, blockedPassword, "192.0.2.223")
 	assert.Equal(t, http.StatusBadRequest, locked.Code)
-	assert.JSONEq(t, wrong.Body.String(), locked.Body.String())
+	var lockedBody struct {
+		RetryAfterSeconds int64 `json:"retry_after_seconds"`
+		Messages          []struct {
+			Message string `json:"message"`
+		} `json:"messages"`
+	}
+	assert.NoError(t, json.Unmarshal(locked.Body.Bytes(), &lockedBody))
+	assert.Positive(t, lockedBody.RetryAfterSeconds)
+	assert.Contains(t, lockedBody.Messages[0].Message, "redefina sua senha")
 	assert.NotContains(t, locked.Body.String(), "access_token")
 
 	assert.Equal(t, http.StatusBadRequest, loginAt(reset.Email, wrongPassword, "192.0.2.224").Code)

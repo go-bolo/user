@@ -5,7 +5,11 @@ import (
 
 	"github.com/go-bolo/bolo"
 	"github.com/go-bolo/bolo/helpers"
+	"github.com/pkg/errors"
+	"gorm.io/gorm"
 )
+
+const PasswordResetTokenLifetime = time.Hour
 
 type AuthTokenModel struct {
 	ID              uint64  `gorm:"primary_key;column:id;" json:"id" filter:"param:id;type:number"`
@@ -85,15 +89,18 @@ func ValidAuthToken(userID string, token string) (bool, *AuthTokenModel, error) 
 	db := bolo.GetDefaultDatabaseConnection()
 
 	err := db.Model(&AuthTokenModel{}).
-		Where("token = ? AND userId = ?", token, userID).
+		Where("token = ? AND userId = ? AND tokenType = ?", token, userID, "resetPassword").
 		First(&authToken).
 		Error
 
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil, nil
+		}
 		return false, nil, err
 	}
 
-	if !authToken.IsValid {
+	if !authToken.IsValid || authToken.CreatedAt.After(time.Now()) || time.Since(authToken.CreatedAt) >= PasswordResetTokenLifetime {
 		return false, nil, nil
 	}
 

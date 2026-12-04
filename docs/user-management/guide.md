@@ -67,7 +67,7 @@ curl "http://localhost:8080/api/user?limit=20&page=1&q=alberto"
 # Get one user
 curl "http://localhost:8080/api/user/42"
 
-# Create a user (username is forced to a new UUID)
+# Create a user (email is stored; username is forced to a new UUID)
 curl -X POST http://localhost:8080/api/user \
   -H "Content-Type: application/json" \
   -d '{"user":{"email":"a@b.com","displayName":"Alberto"}}'

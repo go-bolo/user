@@ -6,6 +6,7 @@ import (
 
 	"github.com/go-bolo/bolo"
 	user_helpers "github.com/go-bolo/user/helpers"
+	user_models "github.com/go-bolo/user/models"
 	"github.com/gorilla/sessions"
 	"github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
@@ -52,6 +53,14 @@ func initRedisSession() {
 }
 
 func SetUserSession(app bolo.App, c echo.Context, user bolo.UserInterface) (*sessions.Session, error) {
+	var password user_models.PasswordModel
+	if err := user_models.FindPasswordByUserID(user.GetID(), &password); err != nil {
+		return nil, fmt.Errorf("error on load password version for session: %w", err)
+	}
+	if password.Password == "" {
+		return nil, fmt.Errorf("cannot create session without a password record")
+	}
+
 	sess, err := session.Get("session", c)
 	if err != nil {
 		if !strings.Contains(err.Error(), "session store not found") {
@@ -62,6 +71,7 @@ func SetUserSession(app bolo.App, c echo.Context, user bolo.UserInterface) (*ses
 	sess.Options = user_helpers.GetSessionOptions(app)
 
 	sess.Values["uid"] = user.GetID()
+	sess.Values["passwordHash"] = password.Password
 	err = sess.Save(c.Request(), c.Response())
 	if err != nil {
 		return nil, err

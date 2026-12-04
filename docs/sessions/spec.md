@@ -92,7 +92,7 @@ Global error-to-flash mapping (`AuthPlugin.OnHTTPError`, `http-error` event): ev
 
 1. `SessionController.Login` casts the context to `*bolo.RequestContext`; if `ctx.IsAuthenticated` it redirects (307) to `/`.
 2. Binds `LoginRequestBody` (bind error → 404 No Content) and validates (validation errors are returned; `OnHTTPError` converts them into flashes).
-3. The shared Redis login throttle checks normalized account and trusted/direct client IP before `ValidUsernamePassword`. Wrong credentials, unknown accounts, passwordless accounts and active throttles use the same generic flash; Redis errors fail closed with `503`. The login page currently re-renders with `200` on credential failures.
+3. The shared Redis login throttle reserves a slot by canonical account ID and trusted/direct client IP before `ValidUsernamePassword`, so pending parallel checks consume capacity atomically. Wrong credentials, unknown accounts, passwordless accounts and active locks use the same generic flash; active locks include remaining seconds, password-recovery guidance and a `Retry-After` header, while requests that find all slots in flight get a short retry prompt without counting as failures. Redis errors fail closed with `503`. The login page currently re-renders with `200` on credential failures.
 4. On success, `UserFindOneByUsername(email, &userRecord)` loads the user and `SetUserSession(ctx.App, c, &userRecord)`:
    - `session.Get("session", c)`; a `"session store not found"` error is tolerated (session proceeds with the returned value).
    - `sess.Options` is replaced with `user_helpers.GetSessionOptions(app)`.

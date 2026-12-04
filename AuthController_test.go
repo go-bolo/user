@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -612,6 +613,7 @@ func TestGenericUserWritesIgnorePrivilegedFields(t *testing.T) {
 	assert.False(t, createResponse.User.Active)
 	assert.False(t, createResponse.User.Blocked)
 	assert.Equal(t, "Created", createResponse.User.DisplayName)
+	assert.Equal(t, "attacker@example.com", createResponse.User.Email)
 
 	assert.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/acl/user/"+target.GetID()+"/roles", `{"userRoles":["administrator"]}`, false).Code)
 	assert.Equal(t, http.StatusForbidden, request(http.MethodPost, "/acl/user/"+target.GetID()+"/roles", `{"userRoles":["administrator"]}`, true).Code)
@@ -734,6 +736,112 @@ func TestForgotPasswordValidTokenResetsPassword(t *testing.T) {
 	validPassword, err = updated.ValidPassword("new-reset-password-strong")
 	assert.NoError(t, err)
 	assert.True(t, validPassword)
+}
+
+func TestForgotPasswordTokenExpiresAfterOneHour(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+	app := NewApp(t)
+	account := &user_models.UserModel{
+		Username: gofakeit.UUID(), Email: gofakeit.UUID() + "@example.com", DisplayName: "Expired reset", Active: true,
+	}
+	assert.NoError(t, account.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer account.Delete()
+
+	token, err := user_models.CreateAuthToken(account.GetID(), "resetPassword")
+	assert.NoError(t, err)
+	defer token.Delete()
+	token.CreatedAt = time.Now().Add(-user_models.PasswordResetTokenLifetime - time.Second)
+	assert.NoError(t, token.Save())
+
+	valid, _, err := user_models.ValidAuthToken(account.GetID(), token.Token)
+	assert.NoError(t, err)
+	assert.False(t, valid)
+
+	otherToken, err := user_models.CreateAuthToken(account.GetID(), "accessToken")
+	assert.NoError(t, err)
+	defer otherToken.Delete()
+	valid, _, err = user_models.ValidAuthToken(account.GetID(), otherToken.Token)
+	assert.NoError(t, err)
+	assert.False(t, valid, "non-reset auth tokens must not authorize password reset")
+}
+
+func TestPasswordResetInvalidatesSessionAndAllowsLoginDuringIPLock(t *testing.T) {
+	s := miniredis.RunT(t)
+	mockedDB := redis.NewClient(&redis.Options{Addr: s.Addr()})
+	user.SessionDBWriter = mockedDB
+	user.SessionDBReader = mockedDB
+	app := NewApp(t)
+	for name, source := range map[string]string{
+		"site/auth/login":      "login page",
+		"site/layouts/default": "{{.Ctx.Content}}",
+		"site/html":            "{{.Ctx.Content}}",
+	} {
+		_, err := app.GetTemplates().New(name).Parse(source)
+		assert.NoError(t, err)
+	}
+	account := &user_models.UserModel{
+		Username: gofakeit.UUID(), Email: gofakeit.UUID() + "@example.com", DisplayName: "Reset session", Active: true,
+	}
+	assert.NoError(t, account.Save(app.NewRequestContext(&bolo.RequestContextOpts{App: app})))
+	defer account.Delete()
+	assert.NoError(t, account.SetPassword("before-reset-password"))
+
+	login := func(password string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]string{"email": account.Email, "password": password})
+		assert.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+		req.RemoteAddr = "192.0.2.77:1234"
+		req.Header.Set(echo.HeaderContentType, "application/json")
+		rec := httptest.NewRecorder()
+		app.GetRouter().ServeHTTP(rec, req)
+		return rec
+	}
+	firstLogin := login("before-reset-password")
+	assert.Equal(t, http.StatusFound, firstLogin.Code)
+	var sessionCookie *http.Cookie
+	for _, candidate := range firstLogin.Result().Cookies() {
+		if candidate.Name == "session" {
+			sessionCookie = candidate
+		}
+	}
+	if assert.NotNil(t, sessionCookie) {
+		for i := 0; i < 3; i++ {
+			assert.NotEqual(t, http.StatusFound, login("incorrect-password").Code)
+		}
+	}
+
+	token, err := user_models.CreateAuthToken(account.GetID(), "resetPassword")
+	assert.NoError(t, err)
+	defer token.Delete()
+	body, err := json.Marshal(map[string]string{
+		"token": token.Token, "userID": account.GetID(), "newPassword": "after-reset-password", "rNewPassword": "after-reset-password",
+	})
+	assert.NoError(t, err)
+	resetReq := httptest.NewRequest(http.MethodPost, "/api/v2/auth/forgot-password/process", bytes.NewReader(body))
+	resetReq.RemoteAddr = "192.0.2.77:1234"
+	resetReq.Header.Set(echo.HeaderContentType, "application/json")
+	resetRec := httptest.NewRecorder()
+	app.GetRouter().ServeHTTP(resetRec, resetReq)
+	assert.Equal(t, http.StatusOK, resetRec.Code)
+
+	assert.Equal(t, http.StatusFound, login("after-reset-password").Code, "reset permits this account to log in without clearing shared IP history")
+	if sessionCookie != nil {
+		staleReq := httptest.NewRequest(http.MethodGet, "/auth/current", nil)
+		staleReq.AddCookie(sessionCookie)
+		staleRec := httptest.NewRecorder()
+		app.GetRouter().ServeHTTP(staleRec, staleReq)
+		assert.Equal(t, http.StatusOK, staleRec.Code)
+		var expired bool
+		for _, candidate := range staleRec.Result().Cookies() {
+			if candidate.Name == "session" && candidate.MaxAge < 0 {
+				expired = true
+			}
+		}
+		assert.True(t, expired, "password change invalidates the previously issued session")
+	}
 }
 
 func TestSessionCookieSecurityAcrossLifecycle(t *testing.T) {
@@ -924,9 +1032,15 @@ func TestLoginEndpointsThrottleFailuresAndResetOnSuccess(t *testing.T) {
 	assert.Equal(t, http.StatusOK, wrongSession.Code)
 	assert.Equal(t, unknownSession.Body.String(), wrongSession.Body.String(), "session login must not reveal account existence")
 	for i := 0; i < 3; i++ {
+		assert.NotEqual(t, http.StatusFound, doSessionLogin(sessionUser.Email, "wrong", fmt.Sprintf("192.0.2.%d", 60+i)).Code)
+	}
+	blockedSession := doSessionLogin(sessionUser.Username, "session-throttle-password", "192.0.2.63")
+	assert.NotEqual(t, http.StatusFound, blockedSession.Code)
+	assert.NotEmpty(t, blockedSession.Header().Get("Retry-After"))
+	for i := 0; i < 3; i++ {
 		assert.Equal(t, http.StatusOK, doSessionLogin(sessionUser.Email, "wrong", "192.0.2.46").Code)
 	}
-	assert.Equal(t, http.StatusOK, doSessionLogin(sessionUser.Email, "session-throttle-password", "192.0.2.46").Code)
+	assert.NotEqual(t, http.StatusFound, doSessionLogin(sessionUser.Email, "session-throttle-password", "192.0.2.46").Code)
 
 	// A real success clears account failures, so a fresh IP starts below threshold.
 	assert.Equal(t, http.StatusBadRequest, doOAuthLogin(u.Email, "wrong", "192.0.2.43").Code)
@@ -940,6 +1054,7 @@ func TestLoginEndpointsThrottleFailuresAndResetOnSuccess(t *testing.T) {
 	blocked := doOAuthLogin(u.Email, "throttle-valid-password", "192.0.2.42")
 	assert.Equal(t, http.StatusBadRequest, blocked.Code)
 	assert.Contains(t, blocked.Body.String(), "Email ou senha incorretos.")
+	assert.Contains(t, blocked.Body.String(), "retry_after_seconds")
 }
 
 func TestLoginEndpointsFailClosedWhenThrottleRedisIsUnavailable(t *testing.T) {

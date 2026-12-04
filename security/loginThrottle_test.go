@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -121,6 +122,132 @@ func TestLoginThrottleRecoversAfterRedisTTL(t *testing.T) {
 	allowed, err = throttle.CanLogin("user@example.com", c)
 	require.NoError(t, err)
 	require.True(t, allowed)
+}
+
+func TestLoginThrottleReportsRemainingTimeAndPasswordResetClearsAccountLockOnly(t *testing.T) {
+	saveLimits(t, 3, time.Minute, 90*time.Second)
+	throttle, _ := newThrottle(t)
+	c := requestContext("192.0.2.10", "")
+	for i := 0; i < 3; i++ {
+		require.NoError(t, throttle.OnLoginFail("user:42", c))
+	}
+
+	remaining, err := throttle.WaitTimeRemaining("user:42", c)
+	require.NoError(t, err)
+	require.Greater(t, remaining, time.Duration(0))
+	require.LessOrEqual(t, remaining, 90*time.Second)
+
+	require.NoError(t, throttle.OnPasswordReset("user:42", c))
+	remaining, err = throttle.WaitTimeRemaining("user:42", c)
+	require.NoError(t, err)
+	require.Zero(t, remaining)
+	remaining, err = throttle.WaitTimeRemaining("user:another", c)
+	require.NoError(t, err)
+	require.Greater(t, remaining, time.Duration(0), "password reset must not clear the shared IP history for other accounts")
+}
+
+func TestBeginLoginReservesOnlyRemainingFailureSlots(t *testing.T) {
+	saveLimits(t, 3, time.Minute, 90*time.Second)
+	throttle, _ := newThrottle(t)
+	c := requestContext("192.0.2.10", "")
+	reservations := make([]security.LoginAttempt, 0, 3)
+	for i := 0; i < 3; i++ {
+		attempt, err := throttle.BeginLogin("user:42", c)
+		require.NoError(t, err)
+		require.True(t, attempt.Allowed)
+		require.NotEmpty(t, attempt.ReservationID)
+		reservations = append(reservations, attempt)
+	}
+
+	busy, err := throttle.BeginLogin("user:42", c)
+	require.NoError(t, err)
+	require.False(t, busy.Allowed)
+	require.False(t, busy.Locked)
+	require.Equal(t, time.Second, busy.RetryAfter)
+	remaining, err := throttle.WaitTimeRemaining("user:42", c)
+	require.NoError(t, err)
+	require.Zero(t, remaining, "in-flight checks must not start the 10-minute failure lock")
+
+	for _, attempt := range reservations {
+		require.NoError(t, throttle.RecordLoginFailure("user:42", c, attempt.ReservationID))
+	}
+	locked, err := throttle.BeginLogin("user:42", c)
+	require.NoError(t, err)
+	require.False(t, locked.Allowed)
+	require.True(t, locked.Locked)
+	require.Greater(t, locked.RetryAfter, time.Duration(0))
+}
+
+func TestLoginReservationCancellationAndExpiryReleaseSlots(t *testing.T) {
+	saveLimits(t, 3, time.Minute, time.Minute)
+	throttle, mr := newThrottle(t)
+	c := requestContext("192.0.2.10", "")
+	first, err := throttle.BeginLogin("user:42", c)
+	require.NoError(t, err)
+	require.True(t, first.Allowed)
+	require.NoError(t, throttle.CancelLoginAttempt("user:42", c, first.ReservationID))
+
+	second, err := throttle.BeginLogin("user:42", c)
+	require.NoError(t, err)
+	require.True(t, second.Allowed)
+	nowMs := float64(time.Now().Add(-time.Second).UnixNano() / int64(time.Millisecond))
+	var pendingKeys []string
+	for _, key := range mr.Keys() {
+		if strings.HasPrefix(key, "login-throttle:pending:") {
+			pendingKeys = append(pendingKeys, key)
+		}
+	}
+	require.Len(t, pendingKeys, 2)
+	for _, key := range pendingKeys {
+		for i := 0; i < 3; i++ {
+			_, err := mr.ZAdd(key, nowMs, fmt.Sprintf("expired-%d", i))
+			require.NoError(t, err)
+		}
+	}
+
+	third, err := throttle.BeginLogin("user:42", c)
+	require.NoError(t, err)
+	require.True(t, third.Allowed, "expired reservation leases must not consume capacity")
+	require.NoError(t, throttle.CancelLoginAttempt("user:42", c, second.ReservationID))
+	require.NoError(t, throttle.CancelLoginAttempt("user:42", c, third.ReservationID))
+}
+
+func TestConcurrentLoginReservationsCannotExceedFailureLimit(t *testing.T) {
+	saveLimits(t, 3, time.Minute, time.Minute)
+	throttle, _ := newThrottle(t)
+	const attempts = 40
+	type result struct {
+		attempt security.LoginAttempt
+		err     error
+	}
+	results := make(chan result, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			attempt, err := throttle.BeginLogin("user:42", requestContext("192.0.2.10", ""))
+			results <- result{attempt: attempt, err: err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	var reservations []security.LoginAttempt
+	for result := range results {
+		require.NoError(t, result.err)
+		if result.attempt.Allowed {
+			reservations = append(reservations, result.attempt)
+			continue
+		}
+		require.False(t, result.attempt.Locked)
+	}
+	require.Len(t, reservations, 3)
+	for _, attempt := range reservations {
+		require.NoError(t, throttle.RecordLoginFailure("user:42", requestContext("192.0.2.10", ""), attempt.ReservationID))
+	}
+	remaining, err := throttle.WaitTimeRemaining("user:42", requestContext("192.0.2.10", ""))
+	require.NoError(t, err)
+	require.Greater(t, remaining, time.Duration(0))
 }
 
 func TestLoginThrottleRedisErrorsFailClosed(t *testing.T) {

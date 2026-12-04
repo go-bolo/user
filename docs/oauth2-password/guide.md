@@ -32,7 +32,7 @@ This plugin owns no database tables and no migrations — all token state lives 
   ```
 
 - Point the token Redis at `SITE_OAUTH2_ADDR_WRITER` / `SITE_OAUTH2_ADDR_READER` (optionally `SITE_OAUTH2_PASSWORD`, `SITE_OAUTH2_DB`). Clients are created on the `configuration` event; initialization is idempotent.
-- Password login is throttled by normalized account and trusted/direct client IP. Throttle reads and writes use the Redis writer. Behind proxies, configure Echo's `IPExtractor` with trusted proxy ranges; arbitrary forwarding headers are ignored by default. Redis failures return `503` rather than silently allowing unbounded checks.
+- Password login reserves account/IP capacity atomically before checking the password, so concurrent in-flight checks cannot exceed the failure threshold. Locked responses include `retry_after_seconds`, the `Retry-After` header and password-recovery guidance; requests arriving only because all checks are in flight receive a short retry response and are not counted. Throttling uses canonical account IDs shared across username/e-mail aliases and trusted/direct client IP. Behind proxies, configure Echo's `IPExtractor` with trusted proxy ranges; arbitrary forwarding headers are ignored by default. Redis failures return `503` rather than silently allowing unbounded checks.
 - **Authenticate** (password grant):
 
   ```

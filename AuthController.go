@@ -872,6 +872,13 @@ func (ctl *AuthController) ForgotPassword_Process(c echo.Context) error {
 		return err
 	}
 
+	authPlugin := ctx.App.GetPlugin("auth").(*AuthPlugin)
+	if authPlugin.LoginThrottle != nil {
+		if err := authPlugin.LoginThrottle.OnPasswordReset("user:"+u.GetID(), c); err != nil {
+			return &bolo.HTTPError{Code: http.StatusServiceUnavailable, Message: "Authentication temporarily unavailable", Internal: err}
+		}
+	}
+
 	// Notify the password change:
 	emails.SendEmailAsync(&emails.EmailOpts{
 		To:           u.Email,

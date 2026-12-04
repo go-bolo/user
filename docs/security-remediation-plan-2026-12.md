@@ -41,12 +41,13 @@
 
 **Código:** `security/loginThrottle.go`, `SessionController.go`, `oauth2_password/handlers.go`, `oauth2_jwt/handlers.go`; testes em `security/loginThrottle_test.go`, `oauth2_jwt/plugin_test.go` e `SecurityFindings_test.go`.
 
-- [x] Primeiro erro conta como 1; limiar usa `MaxErrors`; `CanLogin` é read-only; contador e bloqueio usam Lua atômico em Redis com TTL `max(ResetTime, WaitTime)`. Leitura e escrita usam o writer para evitar réplica stale. Cada plugin cria um client (não por tentativa) e fecha no evento `close`.
-- [x] Os logins de sessão, OAuth2 opaco e OAuth2 JWT verificam antes da senha e contam senha incorreta, conta inexistente e senha ausente. Buckets independentes por identificador normalizado/hasheado e IP; sucesso limpa somente a conta, mantendo histórico IP até TTL. Respostas de erro de credencial são genéricas; erro Redis retorna 503 (fail-closed). O IP usa IPExtractor configurado pelo host ou `RemoteAddr`; XFF não configurado é ignorado.
-- [x] Cobertura com `miniredis`: limiar e contagem não mutada em bloqueio, TTL/recuperação sem sleeps, reset após sucesso, bucket por conta e IP, XFF arbitrário, erro de storage, chamadas concorrentes e integração em `/login`, `/auth/grant-password/authenticate` e `/auth/jwt/authenticate`. A cobertura JWT também verifica conta inexistente/sem senha, resposta não enumerável e mantém os 403 após senha válida para contas inativas/bloqueadas.
-- **Validação SEC-03:** `go test ./security -run '^TestLoginThrottle' -count=1` — passou. `go test . -run '^TestLoginEndpoints(ThrottleFailuresAndResetOnSuccess|FailClosedWhenThrottleRedisIsUnavailable)$' -count=1` — passou. `go test ./oauth2_jwt -run '^TestJWTAuthenticateThrottle' -count=1 -v` e `go test ./oauth2_jwt -count=1` — passaram. `go test -race ./security -run '^TestLoginThrottleFailureUpdatesAreAtomicUnderConcurrency$' -count=1` — passou. `go test ./...` — passou em todos os pacotes após incluir `/auth/jwt/authenticate`.
-- **Complemento de SEC-03 na revisão final:** a revisão da etapa 8 identificou o endpoint adicional `/auth/jwt/authenticate` quando `oauth2_jwt` está instalado; ele também agora checa/atualiza o throttle antes da senha e fecha o client no ciclo do plugin. Testes verificam threshold/reset, usuário desconhecido/sem senha e resposta genérica, Redis indisponível (503), além de manter 403 para contas inativas/bloqueadas com credenciais válidas. A etapa 8 permanece pendente de autorização/continuação.
-- **Ressalvas SEC-03:** hosts atrás de proxy devem configurar `Echo#IPExtractor` com ranges confiáveis; sem ele, a biblioteca deliberadamente limita pelo endereço direto da conexão. O bucket de IP não é zerado por login válido, para impedir que um sucesso facilite password spraying; mantém contagem até expiração TTL. `AUTH_THROTTLE_REDIS_ADDR_READER` é ignorado e mantido apenas como configuração legada; a leitura usa o writer.
+- [x] Antes de verificar a senha, `BeginLogin` reserva atomicamente slots por conta canônica e IP em sorted sets Redis. `MaxErrors` limita falhas confirmadas mais verificações em andamento. Capacidade cheia sem bloqueio confirmado retorna retry de um segundo sem contar falha; falhas internas e credenciais válidas liberam a reserva sem registrar erro. Reservas abandonadas expiram após dois minutos.
+- [x] A terceira falha real inicia `WaitTime` (10 minutos por padrão); resultados atrasados de reservas já admitidas não estendem um bloqueio ativo. Sucesso limpa apenas o contador da conta e mantém histórico IP. Após reset válido de senha, a conta tem exceção de uma hora ao bloqueio compartilhado do IP, sem apagar o histórico de outras contas.
+- [x] Respostas de bloqueio mostram o tempo restante e orientação para recuperar a senha; APIs incluem `retry_after_seconds` e `Retry-After`. Respostas de capacidade concorrente pedem retry curto sem sugerir reset. Redis continua fail-closed com HTTP 503; IP usa `IPExtractor` configurado pelo host ou `RemoteAddr`, ignorando XFF não confiável.
+- [x] Cobertura com `miniredis`: slots pendentes, limite concorrente, falhas atômicas, cancelamento, expiração de lease, TTL, reset/sucesso, limites por conta/IP, XFF arbitrário e erro de storage; integração em `/login`, `/auth/grant-password/authenticate` e `/auth/jwt/authenticate` inclui usuário inexistente/sem senha, resposta genérica e 403 para contas inativas/bloqueadas.
+- **Validação SEC-03 atualizada:** `go test ./... -count=1`, `go test -race ./security -count=1`, `go vet ./...` e `git diff --check` passaram. Cada plugin mantém um client Redis, usa o writer e fecha no evento `close`.
+- **Complemento SEC-03:** a revisão também cobriu `/auth/jwt/authenticate` quando `oauth2_jwt` está instalado. O throttle limita slots simultâneos antes da senha em todos os três handlers.
+- **Ressalvas SEC-03:** hosts atrás de proxy devem configurar `Echo#IPExtractor` com ranges confiáveis. `AUTH_THROTTLE_REDIS_ADDR_READER` segue ignorado como configuração legada; leitura e escrita usam o writer.
 
 ## 5. SEC-04 — política de senha nos pontos de escrita (alta)
 
@@ -78,15 +79,15 @@
 ## 8. Encerramento e operação
 
 - [x] Revisar regressões e snapshots. `SecurityFindings_test.go` e qualquer teste com prefixo `TestSecurityReproduction_` não existem nesta árvore; as regressões equivalentes estão em `AuthController_test.go`, `security/loginThrottle_test.go`, `security/password_policy_test.go` e `oauth2_jwt/plugin_test.go`. Os dois snapshots existentes cobrem apenas `GetCurrentUser` autenticado/anônimo, não codificam os comportamentos remediados e permaneceram inalterados.
-- [x] Atualizar contratos e guias afetados: `authentication/spec.md` e `guide.md`, `sessions/spec.md` e `guide.md`, `oauth2-password/spec.md` e `guide.md`, `oauth2-jwt/spec.md` e `guide.md`, `user-management/spec.md`. `security-audit-2026-12.md` foi mantido como registro histórico, sem reescrita.
-- [x] Validação final sem cache: `go test ./... -count=1` — passou em todos os pacotes (`user`, `helpers`, `oauth2_jwt`, `oauth2_password`, `security`; pacotes sem testes reportados normalmente). A busca por `TestSecurityReproduction_` não encontrou testes Go; a execução condicional `go test ./... -run '^TestSecurityReproduction_' -count=1` não foi feita porque o prefixo original não foi mantido.
-- [x] Registrar conclusão individual e separar código de operação:
+- [x] Atualizar contratos e guias afetados: authentication, sessions, oauth2-password, oauth2-jwt, user-management e este plano. `security-audit-2026-12.md` foi mantido como registro histórico, sem reescrita.
+- [x] Validação final sem cache: `go test ./... -count=1`, `go test -race ./security -count=1`, `go vet ./...` e `git diff --check` passaram. A busca por `TestSecurityReproduction_` não encontrou testes Go; a execução condicional `go test ./... -run '^TestSecurityReproduction_' -count=1` não foi feita porque o prefixo original não foi mantido.
+- [x] Registrar conclusão individual e separar código de operação. Os hashes abaixo referem-se às remediações inicialmente commitadas; complementos solicitados posteriormente estão descritos ao final desta seção:
 
 | Achado | Status | Commit(s) de remediação |
 | --- | --- | --- |
 | SEC-01 — escalada de roles | Corrigido no módulo; cobertura HTTP de escrita genérica e ACL | `18791d6` |
 | SEC-02 — cookie de sessão | Corrigido no módulo; login, re-save, logout/expiração e dev HTTP testados | `12fb688` |
-| SEC-03 — limite de login | Corrigido nos logins de sessão, OAuth2 opaco e JWT; Redis fail-closed | `df90b6f`, `3b03132`, `21a79a4` |
+| SEC-03 — limite de login | Remediação inicial commitada; complementada nesta atualização com reservas concorrentes, limite canônico conta/IP e respostas com retry | `df90b6f`, `3b03132`, `21a79a4` |
 | SEC-04 — política de senha | Corrigido em HTML/API, aliases admin, reset e camada bcrypt | `10c53a4` |
 | SEC-05 — vazamento em logs | Corrigido nos logs e erros internos; teste de reset válido/inválido | `34ce812`, `2d963fe` |
 | SEC-06 — redirect do reset | Corrigido para caminho local estrito antes de alterar estado | `28a700d` |
@@ -101,4 +102,10 @@
 
 **Limite de escopo observado:** o login por código de Facebook (`POST /auth/facebook/app-login-code`) não é um fluxo de senha e segue sem throttle próprio, conforme `docs/facebook-auth/spec.md`; não foi incluído na SEC-03 e requer avaliação/remediação separada se o host precisar de rate limit nesse endpoint.
 
-**Resultado:** as sete classes de achado estão cobertas no código e pelas regressões registradas acima; a suíte final sem cache passou. Nenhuma ação operacional/deploy/produção foi executada ou verificada. Este resultado não altera o registro histórico em `security-audit-2026-12.md` nem afirma estado de produção.
+## Complementos solicitados após a auditoria
+
+- A criação de usuário pelo CRUD genérico persiste `email` como no exemplo de `docs/user-management/guide.md`; atualizações genéricas continuam sem alterar e-mail ou campos de identidade/privilegiados.
+- Tokens de recuperação aceitam somente o tipo `resetPassword` e expiram após uma hora. Reset válido invalida sessões de cookie por comparação da versão do hash de senha; sessões antigas sem esse marcador expiram no próximo acesso autenticado após o deploy.
+- O reset limpa o bloqueio da conta e concede a ela uma exceção de uma hora ao bloqueio compartilhado do IP, preservando o histórico IP para outras contas.
+
+**Resultado:** as sete classes de achado e os complementos solicitados estão cobertos no código, documentação e regressões listadas; a validação completa passou. Nenhuma ação operacional/deploy/produção foi executada ou verificada. Este resultado não altera o registro histórico em `security-audit-2026-12.md` nem afirma estado de produção.
